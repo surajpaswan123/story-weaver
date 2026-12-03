@@ -14,6 +14,8 @@ import main
 @pytest.fixture
 def isolated_stories(tmp_path, monkeypatch):
     monkeypatch.setattr(main, "STORIES_DIR", str(tmp_path))
+    monkeypatch.setattr(main, "db_conn_str", "")
+    monkeypatch.setattr(main, "postgres_active", False)
     return tmp_path
 
 
@@ -287,11 +289,23 @@ def test_rules_editor_discards_partial_output_before_fallback(monkeypatch):
     assert output == "clean-fallback"
 
 
-def test_logs_are_super_admin_only(monkeypatch):
+def test_logs_redact_secrets_for_non_super_admins(monkeypatch):
     monkeypatch.setattr(main, "firebase_initialized", True)
-    with pytest.raises(HTTPException) as exc:
-        asyncio.run(main.get_server_logs({"uid": "user-1", "is_super_admin": False, "is_guest": False}))
-    assert exc.value.status_code == 403
+    monkeypatch.setattr(main, "SERVER_LOGS", [
+        "ok line",
+        "key=AIzaSy1234567890123456789012345 sk=sk-ant-secret1234567890 dsn=postgresql://user:pass@host/db",
+    ])
+    non_admin = asyncio.run(main.get_server_logs({"uid": "user-1", "is_super_admin": False, "is_guest": False}))
+    assert non_admin["is_super_admin"] is False
+    assert non_admin["logs"][0] == "ok line"
+    assert "AIzaSy" not in non_admin["logs"][1]
+    assert "sk-ant-" not in non_admin["logs"][1]
+    assert "user:pass@host" not in non_admin["logs"][1]
+    assert "[REDACTED]" in non_admin["logs"][1]
+
+    admin = asyncio.run(main.get_server_logs({"uid": "admin-1", "is_super_admin": True, "is_guest": False}))
+    assert admin["is_super_admin"] is True
+    assert "sk-ant-secret1234567890" in admin["logs"][1]
 
 
 def test_main_entrypoint_is_after_all_route_definitions():
@@ -305,7 +319,9 @@ def test_live_probe_failures_are_rejected_at_the_api_boundary(isolated_stories, 
     monkeypatch.setattr(main, "postgres_active", False)
     client = TestClient(main.app)
 
-    assert client.get("/api/logs").status_code == 403
+    logs_res = client.get("/api/logs")
+    assert logs_res.status_code == 200
+    assert logs_res.json()["is_super_admin"] is False
     assert client.post("/api/user/settings", json={"openai_base_url": "http://127.0.0.1/v1"}).status_code == 403
     assert client.post("/stories/create", json={"name": "guest-probe"}).status_code == 403
     assert client.delete("/story/guest-probe").status_code == 403
@@ -469,7 +485,7 @@ def test_manual_analysis_preserves_not_found_status(isolated_stories):
     with pytest.raises(HTTPException) as exc:
         asyncio.run(main.trigger_analysis(
             "missing-story",
-            {"uid": "signed-user", "is_guest": False, "is_super_admin": False},
+            user_info={"uid": "signed-user", "is_guest": False, "is_super_admin": False},
         ))
     assert exc.value.status_code == 404
 
@@ -559,3 +575,154 @@ def test_two_signed_accounts_with_same_story_name_remain_isolated(isolated_stori
         assert client.get("/story/shared-title/rules").json()["text"] == "account one rules"
     finally:
         main.app.dependency_overrides.clear()
+
+
+def test_refresh_live_provider_models_preserves_other_providers(monkeypatch):
+    original = dict(main.DYNAMIC_PROVIDER_MODELS)
+    seeded = {
+        "google": {"name": "Google Gemini", "models": ["gemini-2.5-flash"]},
+        "groq": {"name": "Groq", "models": ["llama-3.3-70b-versatile"]},
+        "openrouter": {"name": "OpenRouter", "models": ["openrouter/free"]},
+        "nvidia": {"name": "NVIDIA NIM", "models": ["old/model"]},
+    }
+    monkeypatch.setattr(main, "DYNAMIC_PROVIDER_MODELS", seeded)
+    monkeypatch.setattr(main, "fetch_nvidia_live_models", lambda: ("nvidia", [{"id": "new/nvidia-model", "created": 123}]))
+
+    main.refresh_live_provider_models()
+
+    assert seeded["nvidia"]["models"] == ["new/nvidia-model"]
+    assert seeded["google"]["models"] == ["gemini-2.5-flash"]
+    assert seeded["groq"]["models"] == ["llama-3.3-70b-versatile"]
+    assert seeded["openrouter"]["models"] == ["openrouter/free"]
+    monkeypatch.setattr(main, "DYNAMIC_PROVIDER_MODELS", original)
+
+
+def test_stream_chunk_normalizer_preserves_whitespace_and_short_tokens():
+    norm = main.StreamChunkNormalizer(seed_text="in")
+    assert norm.take("into") == "into"
+    assert norm.take("Hello") == "Hello"
+    assert norm.take(" ") == " "
+    assert norm.take("world") == "world"
+    assert norm.take("\n\n") == "\n\n"
+    assert norm.take(".") == "."
+    assert norm.take(".") == "."
+    assert norm.take(".") == "."
+    assert norm.take("in") == "in"
+    assert norm.take("into") == "into"
+    assert norm.take("A substantial repeated phrase.") == "A substantial repeated phrase."
+    assert norm.take("A substantial repeated phrase.") == ""
+
+
+def test_save_user_keys_clears_keys_with_multiple_openai_urls(isolated_stories, monkeypatch):
+    monkeypatch.setattr(main, "db_firestore", None)
+    monkeypatch.setattr(main.socket, "getaddrinfo", lambda *a, **kw: [(2, 1, 6, "", ("8.8.8.8", 443))])
+
+    saved = main.save_user_keys("multi-url-user", {
+        "openai_api_key": "",
+        "openai_base_url": "https://one.example.com/v1\nhttps://two.example.com/v1",
+        "openai_base_url_auth": "key\nkey",
+    }, clear_keys=["openai_api_key"])
+
+    assert saved["openai_api_key"] == ""
+    assert saved["openai_base_url"] == "https://one.example.com/v1\nhttps://two.example.com/v1"
+
+
+def test_local_audio_begin_sanitizes_reserved_filename_and_supports_browser_stop(isolated_stories, monkeypatch):
+    monkeypatch.setattr(main, "db_firestore", None)
+    user = {"uid": "audio-stop-user", "email": "u@example.com", "is_guest": False, "is_super_admin": False}
+    main.app.dependency_overrides[main.require_authenticated_user] = lambda: user
+    main.app.dependency_overrides[main.get_current_user_id] = lambda: user["uid"]
+    try:
+        client = TestClient(main.app)
+        assert client.post("/stories/create", json={"name": "Audio Safe"}).status_code == 200
+        story_path = Path(main.get_story_path("audio-safe", uid=user["uid"], create=False))
+        story_path.write_text("# Audio Safe\nOriginal manuscript prose.\n", encoding="utf-8")
+
+        begin = client.post(
+            "/story/audio-safe/local-audio-begin",
+            data={"user_input": "Use this track"},
+            files={"audio": ("../story.md", b"ID3-audio-bytes", "audio/mpeg")},
+        )
+        assert begin.status_code == 200
+        body = begin.json()
+        assert body["run_id"]
+        assert body["audio_name"] != "story.md"
+        assert "Original manuscript prose." in story_path.read_text(encoding="utf-8")
+
+        stop_res = client.post("/story/audio-safe/stop", json={"run_id": body["run_id"]})
+        assert stop_res.status_code == 200
+        assert stop_res.json()["stopped"] is True
+        chat_log = json.loads((story_path.parent / "chat_log.json").read_text(encoding="utf-8"))
+        assert chat_log == []
+        assert all(m.get("text") != "Use this track" for m in client.get("/story/audio-safe/chat").json()["messages"])
+    finally:
+        main.app.dependency_overrides.clear()
+
+
+def test_generate_audio_sanitizes_filename_and_completes_cleanly(isolated_stories, monkeypatch):
+    monkeypatch.setattr(main, "db_firestore", None)
+    monkeypatch.setattr(main, "analyze_media_only", lambda *a, **kw: "Rain on glass.")
+    monkeypatch.setattr(main, "background_analysis", lambda *a, **kw: None)
+    monkeypatch.setattr(main, "stream_with_fallback", lambda *a, **kw: (iter([main.GenericChunk("She listened to the rain.")]), "mock-model", False))
+    user = {"uid": "audio-gen-user", "email": "u@example.com", "is_guest": False, "is_super_admin": True}
+    main.app.dependency_overrides[main.require_authenticated_user] = lambda: user
+    try:
+        client = TestClient(main.app)
+        assert client.post("/stories/create", json={"name": "Rain Story"}).status_code == 200
+        story_dir = Path(main.get_story_dir("rain-story", uid=user["uid"], create=False))
+        (story_dir / "story.md").write_text("# Rain Story\nExisting scene.\n", encoding="utf-8")
+
+        res = client.post(
+            "/generate-audio",
+            data={"story_id": "Rain Story", "user_input": "Next beat", "skip_rules_check": "true"},
+            files={"audio": ("story.md", b"mock-audio-bytes", "audio/mpeg")},
+        )
+        assert res.status_code == 200
+        story_text = (story_dir / "story.md").read_text(encoding="utf-8")
+        assert "Existing scene." in story_text
+        assert "She listened to the rain." in story_text
+    finally:
+        main.app.dependency_overrides.clear()
+
+
+def test_delete_dangling_prompts_rejects_while_analysis_is_running(isolated_stories, monkeypatch):
+    monkeypatch.setattr(main, "db_firestore", None)
+    user = {"uid": "dangling-user", "email": "u@example.com", "is_guest": False, "is_super_admin": False}
+    main.app.dependency_overrides[main.require_authenticated_user] = lambda: user
+    monkeypatch.setattr(main, "get_analysis_status", lambda sid, uid: {"state": "running"})
+    try:
+        client = TestClient(main.app)
+        res = client.post("/story/any-story/delete-dangling")
+        assert res.status_code == 409
+    finally:
+        main.app.dependency_overrides.clear()
+
+
+def test_background_analysis_matches_mixed_case_custom_categories(isolated_stories, monkeypatch):
+    monkeypatch.setattr(main, "db_firestore", None)
+    uid = "cat-case-user"
+    story_dir = Path(main.get_story_dir("case-story", uid=uid))
+    (story_dir / "story.md").write_text("# Case Story\nOpening.\n", encoding="utf-8")
+    (story_dir / "summary.md").write_text("", encoding="utf-8")
+    (story_dir / "Main_Factions.md").write_text("## Main_Factions\n", encoding="utf-8")
+    (story_dir / "WorldLore.md").write_text("## WorldLore\n", encoding="utf-8")
+    monkeypatch.setattr(main, "auto_spawn_categories", lambda *a, **kw: [])
+    monkeypatch.setattr(main, "run_user_task_completion", lambda *a, **kw: (
+        "## main_factions\n- Silver Watch: patrols the docks.\n\n"
+        "## WORLDLORE\n- Eclipse Tide: rises every autumn.\n\n"
+        "## Summary\nThe watch gathers.\n\n"
+        "## Consistency\nNo issues found.\n",
+        "mock-model",
+    ))
+
+    main.background_analysis(
+        "case-story",
+        "Opening.",
+        "The Silver Watch waited under the Eclipse Tide.",
+        user_id=uid,
+        user_info={"uid": uid, "is_super_admin": False},
+    )
+
+    assert "Silver Watch" in (story_dir / "Main_Factions.md").read_text(encoding="utf-8")
+    assert "Eclipse Tide" in (story_dir / "WorldLore.md").read_text(encoding="utf-8")
+    assert "The watch gathers." in (story_dir / "summary.md").read_text(encoding="utf-8")

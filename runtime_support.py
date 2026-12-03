@@ -104,7 +104,10 @@ class HistoryChanged(ValueError):
 
 
 def _revision(stat):
-    signature = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+    # Python on Windows fills st_ctime_ns from LastWriteTime in os.fstat() and
+    # CreationTime in os.stat(), which diverge when a write spans >1ms.
+    ctime_ns = 0 if os.name == "nt" else stat.st_ctime_ns
+    signature = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, ctime_ns)
     return hashlib.blake2s(repr(signature).encode(), digest_size=12).hexdigest()
 
 

@@ -118,8 +118,9 @@ function keyRowTemplate(placeholder, index, total) {
     removeBtn.title = 'Remove this key before saving';
     removeBtn.setAttribute('aria-label', `Remove API key ${index + 1}`);
     removeBtn.addEventListener('click', () => {
+        const listEl = row.closest('.keylist');
         row.remove();
-        renumberKeyRows(row.closest('.keylist'));
+        renumberKeyRows(listEl);
     });
     row.appendChild(input);
     row.appendChild(removeBtn);
@@ -322,6 +323,7 @@ document.addEventListener('click', (e) => {
     const count = listEl.querySelectorAll('.key-input').length;
     if (count >= 10) return;  // sanity cap
     listEl.appendChild(keyRowTemplate(KEY_PLACEHOLDERS[provider] || '', count, count + 1));
+    renumberKeyRows(listEl);
     const inputs = listEl.querySelectorAll('.key-input');
     inputs[inputs.length - 1]?.focus();
 });
@@ -455,20 +457,83 @@ function renderUserSettingsUI() {
     if (document.getElementById('input-local-audio-model')) document.getElementById('input-local-audio-model').dataset.val = masked.local_audio_model || '';
 }
 
+let _settingsModalOpener = null;
+
+function _getModalFocusableElements(modal) {
+    return [...modal.querySelectorAll('a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])')]
+        .filter(el => el.offsetParent !== null);
+}
+
 function toggleSettingsModal() {
     const modal = document.getElementById('settings-modal');
     if (!modal) return;
+    const willOpen = modal.classList.contains('hidden');
     modal.classList.toggle('hidden');
-    if (!modal.classList.contains('hidden')) {
+    if (willOpen) {
+        _settingsModalOpener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
         fetchUserSettings();
+        const focusables = _getModalFocusableElements(modal);
+        (modal.querySelector('#close-settings-btn') || focusables[0])?.focus();
+    } else if (_settingsModalOpener && typeof _settingsModalOpener.focus === 'function') {
+        _settingsModalOpener.focus();
+        _settingsModalOpener = null;
     }
 }
+
+document.addEventListener('keydown', (e) => {
+    const settingsModal = document.getElementById('settings-modal');
+    const overrideModal = document.getElementById('confirm-override-modal');
+    const guestNag = document.getElementById('guest-nag-overlay');
+    if (e.key === 'Escape') {
+        if (overrideModal && !overrideModal.classList.contains('hidden')) {
+            overrideModal.classList.add('hidden');
+            return;
+        }
+        if (guestNag) {
+            guestNag.remove();
+            return;
+        }
+        if (settingsModal && !settingsModal.classList.contains('hidden')) {
+            toggleSettingsModal();
+            return;
+        }
+    }
+    if (e.key === 'Tab' && settingsModal && !settingsModal.classList.contains('hidden')) {
+        const focusables = _getModalFocusableElements(settingsModal);
+        if (!focusables.length) return;
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        if (e.shiftKey && document.activeElement === first) {
+            e.preventDefault();
+            last.focus();
+        } else if (!e.shiftKey && document.activeElement === last) {
+            e.preventDefault();
+            first.focus();
+        }
+    }
+});
 
 async function saveUserSettings(e) {
     if (e) e.preventDefault();
     const btn = document.getElementById('save-settings-btn');
     const msg = document.getElementById('settings-status-msg');
     if (btn) btn.disabled = true;
+
+    const _readModelOverrideSelect = (id) => {
+        const sel = document.getElementById(id);
+        if (!sel) return '';
+        if (sel.disabled && sel.dataset?.val !== undefined) return String(sel.dataset.val).trim();
+        return (sel.value || '').trim();
+    };
+    const _readLocalModelOverrideSelect = (id) => {
+        const sel = document.getElementById(id);
+        if (!sel) return '';
+        // Keep saved local overrides when local server models were not fetched (e.g. offline).
+        if (sel.options && sel.options.length <= 1 && sel.dataset?.val !== undefined) {
+            return String(sel.dataset.val).trim();
+        }
+        return (sel.value || '').trim();
+    };
 
     const payload = {
         gemini_api_key: getKeyListValues('gemini'),
@@ -482,18 +547,18 @@ async function saveUserSettings(e) {
         openrouter_api_key: getKeyListValues('openrouter'),
         groq_api_key: getKeyListValues('groq'),
         nvidia_api_key: getKeyListValues('nvidia'),
-        story_model: document.getElementById('input-story-model').value.trim(),
-        background_model: document.getElementById('input-background-model').value.trim(),
-        rules_model: document.getElementById('input-rules-model').value.trim(),
-        audio_model: document.getElementById('input-audio-model').value.trim(),
+        story_model: _readModelOverrideSelect('input-story-model'),
+        background_model: _readModelOverrideSelect('input-background-model'),
+        rules_model: _readModelOverrideSelect('input-rules-model'),
+        audio_model: _readModelOverrideSelect('input-audio-model'),
         local_enabled: document.getElementById('input-local-enabled')?.checked ? 'true' : '',
         local_base_url: document.getElementById('input-local-base-url')?.value?.trim() || '',
         local_api_key: document.getElementById('input-local-key')?.value?.trim() || '',
         local_name: document.getElementById('input-local-name')?.value?.trim() || '',
-        local_story_model: document.getElementById('input-local-story-model')?.value?.trim() || '',
-        local_background_model: document.getElementById('input-local-background-model')?.value?.trim() || '',
-        local_rules_model: document.getElementById('input-local-rules-model')?.value?.trim() || '',
-        local_audio_model: document.getElementById('input-local-audio-model')?.value?.trim() || '',
+        local_story_model: _readLocalModelOverrideSelect('input-local-story-model'),
+        local_background_model: _readLocalModelOverrideSelect('input-local-background-model'),
+        local_rules_model: _readLocalModelOverrideSelect('input-local-rules-model'),
+        local_audio_model: _readLocalModelOverrideSelect('input-local-audio-model'),
         clear_keys: document.getElementById('clear-api-keys')?.checked
             ? ['gemini_api_key', 'openai_api_key', 'openrouter_api_key', 'groq_api_key', 'nvidia_api_key', 'local_api_key']
             : [],
@@ -519,11 +584,9 @@ async function saveUserSettings(e) {
             setTimeout(() => { msg.textContent = ''; }, 3500);
         }
 
-        // Clear input boxes after saving for safety
+        // Clear secret key inputs after saving; keep non-secret fields intact until fetchUserSettings() refreshes.
         ['gemini','openai','openrouter','groq','nvidia'].forEach(p => clearKeyListInputs(p));
         if (document.getElementById('input-local-key')) document.getElementById('input-local-key').value = '';
-        if (document.getElementById('input-local-base-url')) document.getElementById('input-local-base-url').value = '';
-        if (document.getElementById('input-local-name')) document.getElementById('input-local-name').value = '';
         if (document.getElementById('clear-api-keys')) document.getElementById('clear-api-keys').checked = false;
 
         await fetchUserSettings();
@@ -542,7 +605,12 @@ async function saveUserSettings(e) {
 let logsPollingInterval = null;
 
         function escapeHtml(text) {
-            return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+            return String(text ?? '')
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;')
+                .replace(/'/g, '&#39;');
         }
 
         async function fetchLogs() {
@@ -569,13 +637,6 @@ let logsPollingInterval = null;
                     logsContent.innerHTML = '<div class="text-stone-500 italic text-center py-4">No server logs captured yet</div>';
                     return;
                 }
-                if (!isSuperAdmin) {
-                    const notice = document.createElement('div');
-                    notice.className = 'text-[10px] text-stone-500 italic text-center py-1 border-b border-stone-800 mb-1';
-                    notice.textContent = '🔑 Secrets are redacted — sign in as the owner to see raw logs';
-                    logsContent.appendChild(notice);
-                }
-
                 logsContent.innerHTML = logs.map(line => {
                     let colorClass = 'text-stone-300';
                     if (line.includes('[RulesEditor]')) colorClass = 'text-amber-300 font-medium';
@@ -585,6 +646,12 @@ let logsPollingInterval = null;
                     
                     return `<div class="${colorClass}">${escapeHtml(line)}</div>`;
                 }).join('');
+                if (!isSuperAdmin) {
+                    const notice = document.createElement('div');
+                    notice.className = 'text-[10px] text-stone-500 italic text-center py-1 border-b border-stone-800 mb-1';
+                    notice.textContent = '🔑 Secrets are redacted — sign in as the owner to see raw logs';
+                    logsContent.prepend(notice);
+                }
 
                 if (autoscroll) {
                     logsContent.scrollTop = logsContent.scrollHeight;
@@ -882,12 +949,12 @@ let logsPollingInterval = null;
     <a href="#user-input" class="sr-only focus-visible-skip">Skip to story input</a>
 
     <!-- MANDATORY LOGIN OVERLAY -->
-    <div id="login-screen" class="fixed inset-0 bg-stone-950/95 backdrop-blur-md z-50 flex items-center justify-center p-4">
+    <div id="login-screen" role="dialog" aria-modal="true" aria-labelledby="login-screen-title" class="fixed inset-0 bg-stone-950/95 backdrop-blur-md z-50 flex items-center justify-center p-4">
         <div class="max-w-md w-full bg-stone-900 border border-stone-800 rounded-2xl shadow-2xl p-8 text-center text-stone-100 flex flex-col items-center">
             <div class="w-16 h-16 bg-amber-500/10 border border-amber-500/20 rounded-2xl flex items-center justify-center mb-6 shadow-inner">
-                <span class="text-3xl">📖</span>
+                <span class="text-3xl" aria-hidden="true">📖</span>
             </div>
-            <h1 class="text-2xl font-bold tracking-tight text-white mb-2">Welcome to Story Weaver</h1>
+            <h1 id="login-screen-title" class="text-2xl font-bold tracking-tight text-white mb-2">Welcome to Story Weaver</h1>
             <p class="text-stone-400 text-sm mb-6 leading-relaxed">
                 An interactive AI-powered story writing companion. Please sign in with Google to access and write your personal stories.
             </p>
@@ -1162,7 +1229,7 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
 
                         <!-- File list -->
                         <div id="file-list" class="space-y-2 mb-6" role="list" aria-label="Story files">
-                            <p class="text-stone-400 italic text-sm">Loading files…</p>
+                            <p class="text-stone-400 italic text-sm" role="listitem">Loading files…</p>
                         </div>
 
                         <!-- Editor: hidden until a file is opened -->
@@ -1575,6 +1642,8 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
             activeStoryId = null;
             activeRunId = null;
             stopPending = false;
+            recoveredStopBusy = false;
+            if (typeof turnActionBusy !== 'undefined') turnActionBusy = false;
             setGenerating(false);
             input.value = '';
             input.disabled = false;
@@ -1587,6 +1656,18 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
             lastUserPrompt = pendingRetryPrompt = '';
             storyDisplay.innerHTML = '';
             truncationBanner.classList.add('hidden');
+            const badgeEl = document.getElementById('model-badge');
+            if (badgeEl) {
+                badgeEl.textContent = '';
+                badgeEl.style.opacity = '0';
+            }
+            if (typeof attachedAudioFile !== 'undefined') attachedAudioFile = null;
+            const audioInputEl = document.getElementById('audio-file-input');
+            if (audioInputEl) audioInputEl.value = '';
+            const audioAttachEl = document.getElementById('audio-attachment');
+            if (audioAttachEl) audioAttachEl.style.display = 'none';
+            const uploadProgEl = document.getElementById('upload-progress');
+            if (uploadProgEl) uploadProgEl.style.display = 'none';
             for (const name of ['summary', 'style', 'rules']) {
                 const field = document.getElementById(`${name}-textarea`);
                 field.value = '';
@@ -1634,6 +1715,7 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
         let activeStoryId = null;  // story being generated, for the /stop call
         let activeRunId = null;  // immutable server run ID returned by /generate
         let stopPending = false;  // queues Stop until the server reveals its run ID
+        const activeLocalAborts = new Map();  // `${storyId}:${runId}` -> abort callback for browser-direct local turns
         const SEND_SVG = '<svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="1.5" stroke="currentColor" class="w-5 h-5" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M6 12L3.269 3.126A59.768 59.768 0 0121.485 12 59.77 59.77 0 013.27 20.876L5.999 12zm0 0h7.5" /></svg>';
         const STOP_SVG = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" class="w-5 h-5" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2" /></svg>';
 
@@ -1662,6 +1744,8 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
                 body: JSON.stringify({ run_id: runId })
             });
             await requireJsonResponse(response, 'Could not stop generation');
+            const abortLocal = typeof activeLocalAborts !== 'undefined' ? activeLocalAborts.get(`${storyId}:${runId}`) : null;
+            if (typeof abortLocal === 'function') abortLocal();
         }
 
         async function stopGeneration() {
@@ -1761,7 +1845,7 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
                 storyList.innerHTML = '';
 
                 if (data.stories.length === 0) {
-                    storyList.innerHTML = '<div class="text-xs text-stone-400 text-center py-4">No stories yet</div>';
+                    storyList.innerHTML = '<div class="text-xs text-stone-400 text-center py-4" role="listitem">No stories yet</div>';
                     switchStory(null, '—');
                     return;
                 }
@@ -1774,8 +1858,9 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
                     div.setAttribute('tabindex', '0');
                     // story.name can come from Firestore/Postgres titles (raw user/AI input) —
                     // escape it before it touches innerHTML or an attribute to prevent stored XSS.
-                    const safeStoryName = escapeHtml(story.name);
-                    div.setAttribute('aria-label', `${safeStoryName}, ${(story.size / 1024).toFixed(1)} kilobytes${story.id === currentStoryId ? ', currently selected' : ''}`);
+                    const rawStoryName = String(story.name || story.id || 'Untitled');
+                    const safeStoryName = escapeHtml(rawStoryName);
+                    div.setAttribute('aria-label', `${rawStoryName}, ${(story.size / 1024).toFixed(1)} kilobytes${story.id === currentStoryId ? ', currently selected' : ''}`);
                     div.setAttribute('aria-current', story.id === currentStoryId ? 'true' : 'false');
 
                     const sizeKB = (story.size / 1024).toFixed(1);
@@ -1784,7 +1869,7 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
                             <div class="text-sm truncate">${safeStoryName}</div>
                             <div class="text-xs text-stone-400">${sizeKB} KB</div>
                         </div>
-                        <button class="delete-btn opacity-0 group-hover:opacity-100 text-stone-400 hover:text-red-500 p-1 transition-opacity" title="Delete" aria-label="Delete story ${safeStoryName}">
+                        <button type="button" class="delete-btn opacity-0 group-hover:opacity-100 focus:opacity-100 group-focus-within:opacity-100 text-stone-400 hover:text-red-500 p-1 transition-opacity" title="Delete" aria-label="Delete story ${safeStoryName}">
                             <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24" aria-hidden="true">
                                 <path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12"/>
                             </svg>
@@ -1797,6 +1882,7 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
                         activateStory();
                     });
                     div.addEventListener('keydown', (e) => {
+                        if (e.target.closest('.delete-btn')) return;
                         if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); activateStory(); }
                     });
 
@@ -1810,7 +1896,7 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
                 restoreSelectedStory(data.stories);
             } catch (err) { if (!isCurrentStoryRead(request)) return;
                 console.error('Failed to load stories:', err);
-                storyList.innerHTML = '<div class="text-xs text-stone-400 text-center py-4 cursor-pointer" onclick="loadStoryList()">Failed to load. Click to retry.</div>';
+                storyList.innerHTML = '<div class="text-xs text-stone-400 text-center py-4 cursor-pointer" role="listitem" onclick="loadStoryList()">Failed to load. Click to retry.</div>';
             }
         }
 
@@ -1844,23 +1930,32 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
             }
             if (!confirm(`Delete this story and ALL its files? This cannot be undone.`)) return;
             try {
-                const res = await authFetch(`/story/${storyId}`, { method: 'DELETE' });
+                const res = await authFetch(`/story/${encodeURIComponent(storyId)}`, { method: 'DELETE' });
                 if (!res.ok) {
                     alert('Failed to delete story. Please try again.');
                     return;
                 }
                 announceToScreenReader('Story deleted.');
                 if (currentStoryId === storyId) {
-                    // Switch to first available story after refresh
                     const listRes = await authFetch('/stories');
-                    const listData = await listRes.json();
-                    const remaining = listData.stories.filter(s => s.id !== storyId);
-                    if (remaining.length > 0) {
-                        switchStory(remaining[0].id, remaining[0].name);
+                    if (listRes.ok) {
+                        const listData = await listRes.json();
+                        const remaining = (listData.stories || []).filter(s => s.id !== storyId);
+                        if (remaining.length > 0) {
+                            switchStory(remaining[0].id, remaining[0].name);
+                        } else {
+                            resetStoryView();
+                            currentStoryId = 'default';
+                            rememberSelectedStory();
+                            storyTitle.textContent = 'Default';
+                            document.getElementById('analyze-btn')?.classList.add('hidden');
+                            loadStory();
+                        }
                     } else {
-                        // No stories left — create default
+                        resetStoryView();
                         currentStoryId = 'default';
                         storyTitle.textContent = 'Default';
+                        document.getElementById('analyze-btn')?.classList.add('hidden');
                         loadStory();
                     }
                 }
@@ -2047,9 +2142,12 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
         })();
 
         function escapeHtml(text) {
-            const div = document.createElement('div');
-            div.textContent = text;
-            return div.innerHTML;
+            return String(text ?? '')
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;')
+                .replace(/'/g, '&#39;');
         }
 
         // ===== STORY LOADING (gradual) =====
@@ -2367,13 +2465,17 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
 
         async function loadElements() {
             const request = beginStoryRead('elements');
+            if (!request.storyId || request.storyId === 'default' || request.storyId === 'null') {
+                elementsGrid.innerHTML = '<div class="text-stone-400 italic col-span-2 text-center mt-10 text-sm" role="listitem">Select a story to view elements...</div>';
+                return;
+            }
             try {
                 const res = await authFetch(`/story/${encodeURIComponent(request.storyId)}/elements`, { signal: request.controller.signal, cache: 'no-store' });
-                const data = await res.json();
+                const data = await requireJsonResponse(res, 'Failed to load elements');
                 if (!isCurrentStoryRead(request)) return;
 
                 if (Object.keys(data).length === 0) {
-                    elementsGrid.innerHTML = '<div class="text-stone-400 italic col-span-2 text-center mt-10 text-sm">Story elements will appear after you start writing...</div>';
+                    elementsGrid.innerHTML = '<div class="text-stone-400 italic col-span-2 text-center mt-10 text-sm" role="listitem">Story elements will appear after you start writing...</div>';
                     return;
                 }
 
@@ -2381,35 +2483,48 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
                 for (const [cat, content] of Object.entries(data)) {
                     const card = document.createElement('div');
                     card.className = `element-card border rounded-lg p-3 ${ELEMENT_COLORS[cat] || 'border-stone-200 bg-stone-50'}`;
+                    card.setAttribute('role', 'listitem');
                     card.innerHTML = `
                         <h3 class="text-xs font-semibold uppercase tracking-wider mb-2 flex items-center gap-1.5">
-                            ${ELEMENT_ICONS[cat] || '📌'} ${cat}
+                            ${ELEMENT_ICONS[cat] || '📌'} ${escapeHtml(cat)}
                         </h3>
-                        <div class="text-xs text-stone-700 whitespace-pre-line leading-relaxed">${escapeHtml(content.replace(/^## .*\n?/, ''))}</div>
+                        <div class="text-xs text-stone-700 whitespace-pre-line leading-relaxed">${escapeHtml(String(content ?? '').replace(/^## .*\n?/, ''))}</div>
                     `;
                     elementsGrid.appendChild(card);
                 }
             } catch (err) { if (!isCurrentStoryRead(request)) return;
                 console.error('Failed to load elements:', err);
+                elementsGrid.innerHTML = `<div class="text-red-700 col-span-2 text-center mt-10 text-sm" role="listitem">${escapeHtml(err.message)}</div>`;
             }
         }
 
         function escapeHtml(text) {
-            const div = document.createElement('div');
-            div.textContent = text;
-            return div.innerHTML;
+            return String(text ?? '')
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;')
+                .replace(/'/g, '&#39;');
         }
 
         // ===== SUMMARY =====
         async function loadSummary() {
             const request = beginStoryRead('summary');
+            const area = document.getElementById('summary-textarea');
+            if (!request.storyId || request.storyId === 'default' || request.storyId === 'null') {
+                area.disabled = true;
+                area.dataset.storyId = '';
+                area.value = '';
+                document.getElementById('summary-status').textContent = '';
+                return;
+            }
             try {
                 const res = await authFetch(`/story/${encodeURIComponent(request.storyId)}/summary`, { signal: request.controller.signal, cache: 'no-store' });
                 const data = await requireJsonResponse(res, 'Failed to load summary');
                 if (!isCurrentStoryRead(request)) return;
-                document.getElementById('summary-textarea').disabled = isGuestMode;
-                document.getElementById('summary-textarea').dataset.storyId = request.storyId;
-                document.getElementById('summary-textarea').value = data.summary || '';
+                area.disabled = isGuestMode;
+                area.dataset.storyId = request.storyId;
+                area.value = data.summary || '';
                 document.getElementById('summary-status').textContent = data.summary ? 'Last loaded just now' : 'No summary yet — it will be created after AI generates content.';
             } catch (err) { if (!isCurrentStoryRead(request)) return;
                 console.error('Failed to load summary:', err);
@@ -2441,13 +2556,21 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
         // ===== STYLE GUIDE =====
         async function loadStyle() {
             const request = beginStoryRead('style');
+            const area = document.getElementById('style-textarea');
+            if (!request.storyId || request.storyId === 'default' || request.storyId === 'null') {
+                area.disabled = true;
+                area.dataset.storyId = '';
+                area.value = '';
+                document.getElementById('style-status').textContent = '';
+                return;
+            }
             try {
                 const res = await authFetch(`/story/${encodeURIComponent(request.storyId)}/style`, { signal: request.controller.signal, cache: 'no-store' });
                 const data = await requireJsonResponse(res, 'Failed to load style');
                 if (!isCurrentStoryRead(request)) return;
-                document.getElementById('style-textarea').disabled = isGuestMode;
-                document.getElementById('style-textarea').dataset.storyId = request.storyId;
-                document.getElementById('style-textarea').value = data.text || '';
+                area.disabled = isGuestMode;
+                area.dataset.storyId = request.storyId;
+                area.value = data.text || '';
                 document.getElementById('style-status').textContent = data.text ? 'Loaded' : 'No style guide yet — add your writing preferences.';
             } catch (err) { if (!isCurrentStoryRead(request)) return; console.error('Failed to load style:', err); }
         }
@@ -2476,13 +2599,21 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
         // ===== WORLD RULES =====
         async function loadRules() {
             const request = beginStoryRead('rules');
+            const area = document.getElementById('rules-textarea');
+            if (!request.storyId || request.storyId === 'default' || request.storyId === 'null') {
+                area.disabled = true;
+                area.dataset.storyId = '';
+                area.value = '';
+                document.getElementById('rules-status').textContent = '';
+                return;
+            }
             try {
                 const res = await authFetch(`/story/${encodeURIComponent(request.storyId)}/rules`, { signal: request.controller.signal, cache: 'no-store' });
                 const data = await requireJsonResponse(res, 'Failed to load rules');
                 if (!isCurrentStoryRead(request)) return;
-                document.getElementById('rules-textarea').disabled = isGuestMode;
-                document.getElementById('rules-textarea').dataset.storyId = request.storyId;
-                document.getElementById('rules-textarea').value = data.text || '';
+                area.disabled = isGuestMode;
+                area.dataset.storyId = request.storyId;
+                area.value = data.text || '';
                 document.getElementById('rules-status').textContent = data.text ? 'Loaded' : 'No rules yet — define your world constraints.';
             } catch (err) { if (!isCurrentStoryRead(request)) return; console.error('Failed to load rules:', err); }
         }
@@ -2533,8 +2664,12 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
         async function loadFileList() {
             const listEl = document.getElementById('file-list');
             if (!listEl) return;
-            listEl.innerHTML = '<p class="text-stone-400 italic text-sm">Loading files…</p>';
             const request = beginStoryRead('files');
+            if (!request.storyId || request.storyId === 'default' || request.storyId === 'null') {
+                listEl.innerHTML = '<p class="text-stone-400 italic text-sm" role="listitem">Select a story to view its files.</p>';
+                return;
+            }
+            listEl.innerHTML = '<p class="text-stone-400 italic text-sm" role="listitem">Loading files…</p>';
             try {
                 const res = await authFetch(`/story/${encodeURIComponent(request.storyId)}/files`, { signal: request.controller.signal, cache: 'no-store' });
                 const data = await requireJsonResponse(res, 'Failed to list files');
@@ -2543,7 +2678,7 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
                 listEl.innerHTML = '';
 
                 if (!files.length) {
-                    listEl.innerHTML = '<p class="text-stone-400 italic text-sm">No files yet — write a turn and the AI will create them.</p>';
+                    listEl.innerHTML = '<p class="text-stone-400 italic text-sm" role="listitem">No files yet — write a turn and the AI will create them.</p>';
                     announceStatus('No story files yet');
                     return;
                 }
@@ -2591,7 +2726,7 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
                 announceStatus(`${files.length} story ${files.length === 1 ? 'file' : 'files'}`);
             } catch (err) { if (!isCurrentStoryRead(request)) return;
                 console.error('Failed to list story files:', err);
-                listEl.innerHTML = `<p class="text-red-700 text-sm">Could not load the file list: ${escapeHtml(err.message)}</p>`;
+                listEl.innerHTML = `<p class="text-red-700 text-sm" role="listitem">Could not load the file list: ${escapeHtml(err.message)}</p>`;
                 announceStatus('Could not load file list');
             }
         }
@@ -2813,11 +2948,15 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
         // ===== CONSISTENCY LOG =====
         async function loadConsistency() {
             const request = beginStoryRead('consistency');
+            const logDiv = document.getElementById('consistency-log');
+            if (!request.storyId || request.storyId === 'default' || request.storyId === 'null') {
+                if (logDiv) logDiv.innerHTML = '<span class="text-stone-400 italic">Select a story to view consistency checks.</span>';
+                return;
+            }
             try {
                 const res = await authFetch(`/story/${encodeURIComponent(request.storyId)}/consistency`, { signal: request.controller.signal, cache: 'no-store' });
-                const data = await res.json();
+                const data = await requireJsonResponse(res, 'Failed to load consistency log');
                 if (!isCurrentStoryRead(request)) return;
-                const logDiv = document.getElementById('consistency-log');
                 if (data.text && data.text.trim()) {
                     logDiv.innerHTML = escapeHtml(data.text);
                 } else {
@@ -2867,6 +3006,13 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
                 if (preparedTurn) {
                     throw new Error('The replacement turn was prepared, but the page is still busy. Use Retry Failed Prompt; your feedback has been preserved.');
                 }
+                return;
+            }
+            if (!currentStoryId || currentStoryId === 'default' || currentStoryId === 'null') {
+                const msg = 'Select or create a story before generating.';
+                if (preparedTurn) throw new Error(msg);
+                announceStatus(msg);
+                announceToScreenReader(msg);
                 return;
             }
             const generationStoryId = currentStoryId;
@@ -2929,7 +3075,7 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
                             
                             yesBtn.onclick = () => {
                                 confirmModal.classList.add('hidden');
-                                if (generationIsCurrent()) submitStory(text, true, regeneration);
+                                if (generationIsCurrent()) submitStory(text, true, regeneration, preparedTurn);
                             };
                             noBtn.onclick = () => {
                                 confirmModal.classList.add('hidden');
@@ -2941,13 +3087,12 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
                 }
             }
 
+            // Recheck after settings awaits before clearing input or starting generation.
+            if (!generationIsCurrent() || isGenerating || observedGeneration?.active) return;
             lastUserPrompt = text;
             input.value = '';
             input.disabled = true;
             sendBtn.disabled = false;
-            // Recheck after settings awaits; two quick submits must not both
-            // pass the initial guard and launch concurrent server requests.
-            if (!generationIsCurrent() || isGenerating || observedGeneration?.active) return;
             activeStoryId = generationStoryId;
             activeRunId = null;
             stopPending = false;
@@ -3007,8 +3152,11 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
             // Accumulate response in memory
             const liveDraft = new StoryLiveStream.Draft();
             let thinkingAnnounced = false;
+            let lastAnnouncedStage = '';
 
             let completed = false;
+            let stoppedTurn = false;
+            let serverSettledError = false;
             let paintTimer = null;
             function paintLiveText() {
                 paintTimer = null;
@@ -3023,6 +3171,7 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
                 const providerVal = document.getElementById('provider-select')?.value || '';
                 const modelVal = getSelectedModel();
                 let response;
+                let clearAttachmentAfterResponse = false;
                 if (providerVal === 'local') {
                     // Local provider wins even with audio attached - multimodal local
                     // models (gemma3, qwen2.5-omni) hear the audio natively.
@@ -3031,12 +3180,8 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
                         name: (audioFileInput && audioFileInput.files && audioFileInput.files[0] && audioFileInput.files[0].name) || 'audio',
                         mime: attachedAudioFile.type || 'audio/mpeg'
                     } : null;
-                    if (!regeneration) {
-                        attachedAudioFile = null;
-                        if (audioFileInput) audioFileInput.value = '';
-                        if (audioAttachment) audioAttachment.style.display = 'none';
-                    }
                     response = await runLocalGeneration(text, modelVal, audioInfo, regeneration);
+                    clearAttachmentAfterResponse = Boolean(audioInfo);
                 } else if (attachedAudioFile && !regeneration) {
                     const formData = new FormData();
                     formData.append('user_input', text);
@@ -3052,16 +3197,24 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
                     progressLabel.textContent = 'Uploading audio...';
                     announceStatus('Uploading audio file...');
 
+                    let freshToken = currentUserToken;
+                    if (typeof currentUser !== 'undefined' && currentUser && typeof currentUser.getIdToken === 'function') {
+                        try {
+                            freshToken = await currentUser.getIdToken();
+                            currentUserToken = freshToken;
+                        } catch (_) {}
+                    }
+
                     response = await new Promise((resolve, reject) => {
                         const xhr = new XMLHttpRequest();
                         xhr.open('POST', '/generate-audio');
-                        if (currentUserToken) {
-                            xhr.setRequestHeader('Authorization', `Bearer ${currentUserToken}`);
+                        if (freshToken) {
+                            xhr.setRequestHeader('Authorization', `Bearer ${freshToken}`);
                         }
                         xhr.responseType = 'blob';
 
                         xhr.upload.onprogress = (e) => {
-                            if (!generationIsCurrent()) return;
+                            if (!generationIsCurrent()) { xhr.abort(); return; }
                             if (e.lengthComputable) {
                                 const pct = Math.round((e.loaded / e.total) * 100);
                                 progressFill.style.width = pct + '%';
@@ -3071,7 +3224,7 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
                         };
 
                         xhr.upload.onload = () => {
-                            if (!generationIsCurrent()) return;
+                            if (!generationIsCurrent()) { xhr.abort(); return; }
                             progressFill.style.width = '100%';
                             progressLabel.textContent = 'Processing audio... AI is listening';
                             announceStatus('Audio uploaded. AI is listening...');
@@ -3080,10 +3233,15 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
                         xhr.onload = () => {
                             if (generationIsCurrent()) progressBar.style.display = 'none';
                             const stream = new Response(xhr.response).body;
+                            const headers = new Headers();
+                            const contentType = xhr.getResponseHeader('Content-Type');
+                            const runHeader = xhr.getResponseHeader('X-Story-Run-Id');
+                            if (contentType) headers.set('Content-Type', contentType);
+                            if (runHeader) headers.set('X-Story-Run-Id', runHeader);
                             resolve(new Response(stream, {
                                 status: xhr.status,
                                 statusText: xhr.statusText,
-                                headers: { 'Content-Type': xhr.getResponseHeader('Content-Type') }
+                                headers
                             }));
                         };
 
@@ -3092,14 +3250,16 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
                             reject(new Error('Upload failed'));
                         };
 
+                        xhr.onabort = () => {
+                            progressBar.style.display = 'none';
+                            reject(new Error('Upload aborted'));
+                        };
+
                         xhr.send(formData);
                     });
 
                     if (!generationIsCurrent()) { await response.body?.cancel(); return; }
-                    // Clear attachment after send
-                    attachedAudioFile = null;
-                    audioFileInput.value = '';
-                    audioAttachment.style.display = 'none';
+                    clearAttachmentAfterResponse = true;
                 } else {
                     response = await authFetch('/generate', {
                         method: 'POST',
@@ -3116,8 +3276,14 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
                 }
 
                 if (!response.ok) {
+                    serverSettledError = true;
                     const errText = await response.text();
                     throw new Error(errText || 'Server Error');
+                }
+                if (clearAttachmentAfterResponse) {
+                    attachedAudioFile = null;
+                    if (audioFileInput) audioFileInput.value = '';
+                    if (audioAttachment) audioAttachment.style.display = 'none';
                 }
 
                 if (!generationIsCurrent()) { await response.body?.cancel(); return; }
@@ -3136,128 +3302,150 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
                 const decoder = new TextDecoder();
                 let buffer = '';
 
+                const handleSseLine = (line) => {
+                    if (!line.startsWith('data: ')) return;
+                    let payload;
+                    try {
+                        payload = JSON.parse(line.substring(6));
+                    } catch (_) {
+                        return;
+                    }
+                    if (payload.type === 'info') {
+                        modelBadge.textContent = payload.model;
+                        modelBadge.style.opacity = '1';
+                        aiHeader.textContent = 'AI said: - ' + payload.model;
+                    } else if (payload.type === 'stopped') {
+                        stoppedTurn = true;
+                        completed = true;
+                        clearTimeout(paintTimer); paintTimer = null;
+                        if (userBlock && userBlock.parentNode) userBlock.remove();
+                        if (aiHeader && aiHeader.parentNode) aiHeader.remove();
+                        if (thinkingToggleBtn && thinkingToggleBtn.parentNode) thinkingToggleBtn.remove();
+                        if (thinkingPanel && thinkingPanel.parentNode) thinkingPanel.remove();
+                        if (statusDiv && statusDiv.parentNode) statusDiv.remove();
+                        if (body && body.parentNode) body.remove();
+                        announceStatus('Generation stopped.');
+                        announceToScreenReader('Generation stopped. No new text was saved.');
+                        loadStoryList();
+                    } else if (payload.type === 'thinking') {
+                        statusDiv.textContent = 'thinking...';
+                        if (!thinkingAnnounced) {
+                            announceStatus('AI is thinking. This may take a while for complex requests.');
+                            thinkingAnnounced = true;
+                        }
+                    } else if (payload.type === 'chunk') {
+                        liveDraft.apply(payload);
+                        if (liveDraft.stage === 'thinking') {
+                            statusDiv.textContent = 'thinking...';
+                            if (!thinkingAnnounced) {
+                                announceStatus('AI is thinking. This may take a while for complex requests.');
+                                thinkingAnnounced = true;
+                            }
+                        } else if (liveDraft.stage === 'editing') {
+                            statusDiv.textContent = 'applying rules and style...';
+                            if (lastAnnouncedStage !== 'editing') {
+                                lastAnnouncedStage = 'editing';
+                                announceStatus('Applying your rules and style...');
+                            }
+                        } else {
+                            statusDiv.textContent = 'generating...';
+                            if (lastAnnouncedStage !== 'generating') {
+                                lastAnnouncedStage = 'generating';
+                                announceStatus('Generating story text...');
+                            }
+                        }
+                        if (!paintTimer) paintTimer = setTimeout(paintLiveText, 100);
+                    } else if (payload.type === 'editing' || payload.type === 'reset') {
+                        liveDraft.apply(payload);
+                        statusDiv.textContent = payload.type === 'editing' ? 'applying rules and style...' : 'generating...';
+                        paintLiveText();
+                    } else if (payload.type === 'replace') {
+                        liveDraft.apply(payload);
+                        paintLiveText();
+                    } else if (payload.type === 'finalizing') {
+                        statusDiv.textContent = 'finalizing...';
+                        announceStatus(payload.message || 'Updating story memory...');
+                    } else if (payload.type === 'retrying') {
+                        const att = payload.attempt || 1;
+                        const max = payload.max || 20;
+                        const wait = payload.wait != null ? payload.wait : '';
+                        const reason = payload.message || 'Provider busy.';
+                        statusDiv.textContent = `${reason} Retry ${att}/${max}...`;
+                        announceStatus(`${reason} Retry ${att} of ${max}` +
+                                       (wait !== '' ? ` in ${wait} seconds.` : '.'));
+                    } else if (payload.type === 'heartbeat') {
+                        // Keeps the connection alive during a long finalizing phase.
+                    } else if (payload.type === 'done') {
+                        completed = true;
+                        clearTimeout(paintTimer); paintTimer = null;
+                        if (liveDraft.buffer) {
+                            liveDraft.append(liveDraft.buffer);
+                            liveDraft.buffer = '';
+                        }
+
+                        statusDiv.remove();
+                        body.textContent = liveDraft.text.replace(/\*/g, '').split(/\n{2,}/).map(p => p.replace(/\n/g, ' ').trim()).filter(p => p).join('\n');
+
+                        announceStatus('Story generation complete.');
+                        setTimeout(() => {
+                            if (generationIsCurrent()) announceToScreenReader(body.textContent);
+                        }, 500);
+
+                        if (liveDraft.thoughts.trim()) {
+                            thinkingPanel.querySelector('.thinking-panel').textContent = liveDraft.thoughts.trim();
+                            thinkingToggleBtn.style.display = '';
+                        } else {
+                            thinkingToggleBtn.remove();
+                            thinkingPanel.remove();
+                        }
+
+                        const actionBar = document.createElement('div');
+                        actionBar.className = 'action-bar';
+                        actionBar.setAttribute('role', 'group');
+                        actionBar.setAttribute('aria-label', 'Story generation actions');
+
+                        actionBar.innerHTML = `
+                            <button class="action-btn" onclick="regenerateStory()" title="Regenerate with same prompt">Regenerate</button>
+                            <button type="button" class="action-btn" onclick="showRegenerateFeedback(this)">Regenerate with feedback</button>
+                            <button class="action-btn" onclick="editLastPrompt(this)" title="Edit your prompt and regenerate">Edit & Redo</button>
+                            <button class="action-btn" onclick="copyResponse(this)" title="Copy AI response">Copy</button>
+                        `;
+                        storyDisplay.appendChild(actionBar);
+                        storyDisplay.scrollTop = userBlock.offsetTop;
+
+                        loadStoryList();
+                    } else if (payload.type === 'warning') {
+                        const warnDiv = document.createElement('div');
+                        warnDiv.className = 'bg-amber-100 border border-amber-400 text-amber-700 px-3 py-2 rounded mb-4 text-sm';
+                        warnDiv.setAttribute('role', 'alert');
+                        warnDiv.innerText = payload.message;
+                        storyDisplay.appendChild(warnDiv);
+                        announceToScreenReader(payload.message);
+                    } else if (payload.type === 'error') {
+                        serverSettledError = true;
+                        throw new Error(payload.message || 'Generation failed.');
+                    }
+                };
+
                 while (true) {
                     const { done, value } = await reader.read();
                     if (!generationIsCurrent()) { await reader.cancel(); return; }
-                    if (done) break;
+                    if (done) {
+                        buffer += decoder.decode();
+                        if (buffer.trim()) {
+                            for (const tailLine of buffer.split('\n')) {
+                                handleSseLine(tailLine.trimEnd());
+                            }
+                        }
+                        break;
+                    }
 
                     buffer += decoder.decode(value, { stream: true });
                     const lines = buffer.split('\n');
                     buffer = lines.pop();
 
                     for (const line of lines) {
-                        if (line.startsWith('data: ')) {
-                            try {
-                                const payload = JSON.parse(line.substring(6));
-                                if (payload.type === 'info') {
-                                    modelBadge.textContent = payload.model;
-                                    modelBadge.style.opacity = '1';
-                                    aiHeader.textContent = 'AI said: - ' + payload.model;
-                                } else if (payload.type === 'stopped') {
-                                    // Server confirmed the abort and cleaned up the
-                                    // partial turn. Remove the dangling 'You said:' +
-                                    // empty 'AI said:' blocks we added for this attempt.
-                                    if (userBlock && userBlock.parentNode) userBlock.remove();
-                                    if (aiHeader && aiHeader.parentNode) aiHeader.remove();
-                                    if (statusDiv && statusDiv.parentNode) statusDiv.remove();
-                                    if (thinkingPanel && thinkingPanel.parentNode) thinkingPanel.remove();
-                                    announceStatus('Generation stopped.');
-                                    announceToScreenReader('Generation stopped. No new text was saved.');
-                                    loadStoryList();
-                                } else if (payload.type === 'thinking') {
-                                    statusDiv.textContent = 'thinking...';
-                                    if (!thinkingAnnounced) {
-                                        announceStatus('AI is thinking. This may take a while for complex requests.');
-                                        thinkingAnnounced = true;
-                                    }
-                                } else if (payload.type === 'chunk') {
-                                    if (statusDiv.textContent === 'thinking...') {
-                                        statusDiv.textContent = 'generating...';
-                                        announceStatus('Generating story text...');
-                                    }
-                                    liveDraft.apply(payload);
-                                    statusDiv.textContent = liveDraft.stage === 'editing' ? 'applying rules and style...' : 'generating...';
-                                    if (!paintTimer) paintTimer = setTimeout(paintLiveText, 100);
-                                } else if (payload.type === 'editing' || payload.type === 'reset') {
-                                    liveDraft.apply(payload);
-                                    statusDiv.textContent = payload.type === 'editing' ? 'applying rules and style...' : 'generating...';
-                                    paintLiveText();
-                                } else if (payload.type === 'replace') {
-                                    // Replace the live draft with the exact committed prose and thoughts.
-                                    liveDraft.apply(payload);
-                                    paintLiveText();
-                                } else if (payload.type === 'finalizing') {
-                                    // Story text is done, but the server is still updating its background
-                                    // memory (characters/items/timeline/etc). Input stays locked until 'done'
-                                    // actually arrives, so the next turn never reads stale memory files.
-                                    statusDiv.textContent = 'finalizing...';
-                                    announceStatus(payload.message || 'Updating story memory...');
-                                } else if (payload.type === 'retrying') {
-                                    // Provider returned 503/429. The server is waiting and will
-                                    // retry the SAME model - tell the user instead of leaving
-                                    // them staring at a silent spinner.
-                                    const att = payload.attempt || 1;
-                                    const max = payload.max || 20;
-                                    const wait = payload.wait != null ? payload.wait : '';
-                                    const reason = payload.message || 'Provider busy.';
-                                    statusDiv.textContent = `${reason} Retry ${att}/${max}...`;
-                                    announceStatus(`${reason} Retry ${att} of ${max}` +
-                                                   (wait !== '' ? ` in ${wait} seconds.` : '.'));
-                                } else if (payload.type === 'heartbeat') {
-                                    // Keeps the connection alive during a long finalizing phase - no UI change needed.
-                                } else if (payload.type === 'done') {
-                                    completed = true;
-                                    clearTimeout(paintTimer); paintTimer = null;
-                                    if (liveDraft.buffer) {
-                                        liveDraft.append(liveDraft.buffer);
-                                        liveDraft.buffer = '';
-                                    }
-
-                                    statusDiv.remove();
-                                    body.textContent = liveDraft.text.replace(/\*/g, '').split(/\n{2,}/).map(p => p.replace(/\n/g, ' ').trim()).filter(p => p).join('\n');
-
-                                    announceStatus('Story generation complete.');
-                                    setTimeout(() => {
-                                        if (generationIsCurrent()) announceToScreenReader(body.textContent);
-                                    }, 500);
-
-                                    if (liveDraft.thoughts.trim()) {
-                                        thinkingPanel.querySelector('.thinking-panel').textContent = liveDraft.thoughts.trim();
-                                        thinkingToggleBtn.style.display = '';
-                                    } else {
-                                        thinkingToggleBtn.remove();
-                                        thinkingPanel.remove();
-                                    }
-
-                                    const actionBar = document.createElement('div');
-                                    actionBar.className = 'action-bar';
-                                    actionBar.setAttribute('role', 'group');
-                                    actionBar.setAttribute('aria-label', 'Story generation actions');
-
-                                    actionBar.innerHTML = `
-                                        <button class="action-btn" onclick="regenerateStory()" title="Regenerate with same prompt">Regenerate</button>
-                                        <button type="button" class="action-btn" onclick="showRegenerateFeedback(this)">Regenerate with feedback</button>
-                                        <button class="action-btn" onclick="editLastPrompt(this)" title="Edit your prompt and regenerate">Edit & Redo</button>
-                                        <button class="action-btn" onclick="copyResponse(this)" title="Copy AI response">Copy</button>
-                                    `;
-                                    storyDisplay.appendChild(actionBar);
-                                    storyDisplay.scrollTop = userBlock.offsetTop;
-
-                                    loadStoryList();
-                                } else if (payload.type === 'warning') {
-                                    const warnDiv = document.createElement('div');
-                                    warnDiv.className = 'bg-amber-100 border border-amber-400 text-amber-700 px-3 py-2 rounded mb-4 text-sm';
-                                    warnDiv.setAttribute('role', 'alert');
-                                    warnDiv.innerText = payload.message;
-                                    storyDisplay.appendChild(warnDiv);
-                                    announceToScreenReader(payload.message);
-                                } else if (payload.type === 'error') {
-                                    throw new Error(payload.message);
-                                }
-                            } catch (parseErr) {
-                                if (parseErr.message && !parseErr.message.includes('JSON')) throw parseErr;
-                            }
-                        }
+                        handleSseLine(line);
                     }
                 }
 
@@ -3267,6 +3455,7 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
                 const isDisconnect = msg.includes('Errno 22') || msg.includes('Errno 9') || msg.includes('network') ||
                     msg.includes('Failed to fetch') || msg.includes('aborted') ||
                     msg.includes('BodyStreamBuffer');
+                if (!isDisconnect) serverSettledError = true;
 
                 if (statusDiv) statusDiv.remove();
 
@@ -3324,18 +3513,23 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
                 clearTimeout(paintTimer);
                 if (!generationIsCurrent()) return;
                 // A dropped client stream does not mean the server worker stopped.
-                // Keep Stop enabled until the authoritative status request settles.
-                if (!completed) observedGeneration = { active: true, state: 'starting' };
+                // Only probe generation-status when a stream disconnected unexpectedly.
+                const recoveryNeeded = !completed && !stoppedTurn && !serverSettledError;
+                if (recoveryNeeded) observedGeneration = { active: true, state: 'starting' };
                 activeReader = null;
                 activeStoryId = null;
                 activeRunId = null;
                 stopPending = false;
                 setGenerating(false);
-                input.disabled = !completed;
+                input.disabled = Boolean(isGuestMode || recoveryNeeded);
                 updateSendButtonState();
-                if (completed) {
+                if (stoppedTurn) {
+                    announceStatus('Ready');
+                } else if (completed) {
                     announceStatus('Ready');
                     await loadStory();
+                } else if (serverSettledError) {
+                    announceStatus('Generation failed.');
                 } else {
                     showGenerationRecovery('Checking whether generation continues on the server…', true);
                     announceStatus('Checking generation status…');
@@ -3411,6 +3605,7 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
         }
 
         let feedbackRegenerationBusy = false;
+        let turnActionBusy = false;
 
         function showRegenerateFeedback(button) {
             if (isGenerating || observedGeneration?.active || generationStatusRequest || feedbackRegenerationBusy) return;
@@ -3494,53 +3689,75 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
                 feedbackRegenerationBusy = false;
                 submit.disabled = false;
                 textarea.disabled = false;
-                input.disabled = false;
+                input.disabled = Boolean(isGuestMode || observedGeneration?.active);
                 updateSendButtonState();
             }
         }
 
         async function regenerateStory() {
-            const request = beginStoryRead('turn-action');
-            if (isGenerating || observedGeneration?.active || generationStatusRequest || feedbackRegenerationBusy) return;
+            if (isGenerating || observedGeneration?.active || generationStatusRequest || feedbackRegenerationBusy || (typeof turnActionBusy !== 'undefined' && turnActionBusy)) return;
+            if (isGuestMode) {
+                showGuestNagDialog();
+                return;
+            }
             if (!lastUserPrompt) {
                 alert('No previous prompt to regenerate.');
                 return;
             }
+            const _pv = document.getElementById('provider-select')?.value;
+            const _mv = getSelectedModel();
+            if (!_pv || !_mv) {
+                const msg = 'Choose a provider and model before regenerating.';
+                announceStatus(msg);
+                announceToScreenReader(msg);
+                return;
+            }
+            const request = beginStoryRead('turn-action');
+            if (typeof turnActionBusy !== 'undefined') turnActionBusy = true;
             // Capture this BEFORE calling undo/loadStory - loadStory() re-derives
             // lastUserPrompt from whatever's now the most recent chat entry, which after
             // undo removes the current turn, would silently become the PREVIOUS prompt.
             const promptToRegenerate = lastUserPrompt;
             try {
                 announceStatus('Undoing last generation...');
-                const res = await authFetch(`/story/${encodeURIComponent(request.storyId)}/undo`, { method: 'POST' });
+                const res = await authFetch(`/story/${encodeURIComponent(request.storyId)}/undo`, {
+                    method: 'POST',
+                    signal: request.controller.signal,
+                });
                 if (!res.ok) {
-                    const err = await res.json();
-                    throw new Error(err.detail || 'Undo failed');
+                    const err = await res.json().catch(() => ({}));
+                    throw new Error(err.detail || `Undo failed (${res.status})`);
                 }
-                // Reload story display to remove old text, then regenerate
                 if (!isCurrentStoryRead(request)) return;
+                resetGenerationMonitor();
                 invalidateFileAfterUndo(request.storyId);
                 await loadStory();
                 if (!isCurrentStoryRead(request)) return;
-                submitStory(promptToRegenerate);
+                await submitStory(promptToRegenerate, false, null, true);
             } catch (err) {
                 if (!isCurrentStoryRead(request)) return;
                 console.error('Regenerate failed:', err);
                 alert('Regenerate failed: ' + err.message);
                 announceStatus('Ready');
+            } finally {
+                if (typeof turnActionBusy !== 'undefined') turnActionBusy = false;
             }
         }
 
         async function deleteDanglingPrompts() {
-            if (observedGeneration?.active || generationStatusRequest) return;
-            const request = beginStoryRead('turn-action');
+            if (isGenerating || observedGeneration?.active || generationStatusRequest || feedbackRegenerationBusy || turnActionBusy) return;
             const ok = window.confirm(
                 'Discard this unanswered prompt? It never received an AI response (generation was interrupted), so no story text is lost.'
             );
             if (!ok) return;
+            const request = beginStoryRead('turn-action');
+            turnActionBusy = true;
             try {
                 announceStatus('Discarding interrupted prompt...');
-                const res = await authFetch(`/story/${encodeURIComponent(request.storyId)}/delete-dangling`, { method: 'POST' });
+                const res = await authFetch(`/story/${encodeURIComponent(request.storyId)}/delete-dangling`, {
+                    method: 'POST',
+                    signal: request.controller.signal,
+                });
                 if (!res.ok) {
                     const err = await res.json().catch(() => ({}));
                     throw new Error(err.detail || `Discard failed (${res.status})`);
@@ -3560,17 +3777,20 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
                 console.error('Discard dangling failed:', err);
                 announceToScreenReader(`Could not discard: ${err.message}`);
                 announceStatus('Discard failed');
+            } finally {
+                turnActionBusy = false;
             }
         }
 
         async function deleteTurn(turnIndex) {
-            if (isGenerating || observedGeneration?.active || generationStatusRequest || feedbackRegenerationBusy) return;
-            const request = beginStoryRead('turn-action');
+            if (isGenerating || observedGeneration?.active || generationStatusRequest || feedbackRegenerationBusy || turnActionBusy) return;
             const humanTurn = turnIndex + 1;
             const ok = window.confirm(
                 `Delete turn ${humanTurn} and restore all story files to their saved state before it? This also removes reference notes added by that turn. Any later manual reference edits will be replaced.`
             );
             if (!ok) return;
+            const request = beginStoryRead('turn-action');
+            turnActionBusy = true;
 
             try {
                 announceStatus(`Deleting turn ${humanTurn}...`);
@@ -3578,6 +3798,7 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ turn_index: turnIndex }),
+                    signal: request.controller.signal,
                 });
                 if (!res.ok) {
                     const err = await res.json().catch(() => ({}));
@@ -3597,6 +3818,8 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
                 console.error('Delete turn failed:', err);
                 announceToScreenReader(`Could not delete turn ${humanTurn}: ${err.message}`);
                 announceStatus('Delete failed');
+            } finally {
+                turnActionBusy = false;
             }
         }
 
@@ -3620,7 +3843,11 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
         }
 
         function editLastPrompt(btn) {
-            if (isGenerating || observedGeneration?.active || generationStatusRequest || feedbackRegenerationBusy) return;
+            if (isGenerating || observedGeneration?.active || generationStatusRequest || feedbackRegenerationBusy || turnActionBusy) return;
+            if (isGuestMode) {
+                showGuestNagDialog();
+                return;
+            }
             if (!lastUserPrompt) {
                 alert('No previous prompt to edit.');
                 return;
@@ -3645,29 +3872,50 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
         }
 
         async function confirmEdit(btn) {
-            const request = beginStoryRead('turn-action');
-            if (isGenerating || observedGeneration?.active || generationStatusRequest || feedbackRegenerationBusy) return;
+            if (isGenerating || observedGeneration?.active || generationStatusRequest || feedbackRegenerationBusy || turnActionBusy) return;
+            if (isGuestMode) {
+                showGuestNagDialog();
+                return;
+            }
             const container = btn.closest('div').parentElement;
             const newPrompt = container.querySelector('textarea').value.trim();
             if (!newPrompt) return;
-            container.remove();
+            const _pv = document.getElementById('provider-select')?.value;
+            const _mv = getSelectedModel();
+            if (!_pv || !_mv) {
+                const msg = 'Choose a provider and model before regenerating.';
+                announceStatus(msg);
+                announceToScreenReader(msg);
+                return;
+            }
+            const request = beginStoryRead('turn-action');
+            turnActionBusy = true;
+            btn.disabled = true;
             try {
                 announceStatus('Undoing last generation...');
-                const res = await authFetch(`/story/${encodeURIComponent(request.storyId)}/undo`, { method: 'POST' });
+                const res = await authFetch(`/story/${encodeURIComponent(request.storyId)}/undo`, {
+                    method: 'POST',
+                    signal: request.controller.signal,
+                });
                 if (!res.ok) {
-                    const err = await res.json();
-                    throw new Error(err.detail || 'Undo failed');
+                    const err = await res.json().catch(() => ({}));
+                    throw new Error(err.detail || `Undo failed (${res.status})`);
                 }
                 if (!isCurrentStoryRead(request)) return;
+                container.remove();
+                resetGenerationMonitor();
                 invalidateFileAfterUndo(request.storyId);
                 await loadStory();
                 if (!isCurrentStoryRead(request)) return;
-                submitStory(newPrompt);
+                await submitStory(newPrompt, false, null, true);
             } catch (err) {
                 if (!isCurrentStoryRead(request)) return;
                 console.error('Edit & regenerate failed:', err);
                 alert('Edit & regenerate failed: ' + err.message);
                 announceStatus('Ready');
+            } finally {
+                turnActionBusy = false;
+                if (btn.isConnected) btn.disabled = false;
             }
         }
 
@@ -3675,13 +3923,14 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
             const container = btn.closest('div').parentElement;
             // Restore the action bar
             const actionBar = document.createElement('div');
-            actionBar.className = 'action-bar';
+            actionBar.className = 'action-bar px-6';
             actionBar.setAttribute('role', 'group');
             actionBar.setAttribute('aria-label', 'Story generation actions');
             actionBar.innerHTML = `
                 <button class="action-btn" onclick="regenerateStory()" aria-label="Regenerate with same prompt" title="Regenerate with same prompt">🔄 Regenerate</button>
                 <button type="button" class="action-btn" onclick="showRegenerateFeedback(this)">Regenerate with feedback</button>
                 <button class="action-btn" onclick="editLastPrompt(this)" aria-label="Edit your prompt and regenerate" title="Edit your prompt and regenerate">✏️ Edit & Redo</button>
+                <button class="action-btn" onclick="copyResponse(this)" title="Copy AI response">Copy</button>
             `;
             container.replaceWith(actionBar);
         }
@@ -3765,8 +4014,19 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
                     } else {
                         currentUser = null;
                         currentUserToken = null;
+                        currentUserSettings = null;
+                        providersData = {};
                         currentStoryId = '';
                         lastUserPrompt = '';
+                        isGuestMode = false;
+                        hideGuestBanner();
+                        if (logsPollingInterval) {
+                            clearInterval(logsPollingInterval);
+                            logsPollingInterval = null;
+                        }
+                        document.getElementById('settings-modal')?.classList.add('hidden');
+                        document.getElementById('logs-sidebar')?.classList.add('hidden');
+                        document.getElementById('confirm-override-modal')?.classList.add('hidden');
                         const storyListEl = document.getElementById('story-list');
                         const storyDisplayEl = document.getElementById('story-display');
                         if (storyListEl) storyListEl.innerHTML = '';
@@ -3819,10 +4079,12 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
         function handleGuestLogin() {
             const loginScreen = document.getElementById('login-screen');
             const appContainer = document.getElementById('app-container');
+            const loginBtn = document.getElementById('login-btn');
             const userProfile = document.getElementById('user-profile');
             const userName = document.getElementById('user-name');
             if (loginScreen) loginScreen.classList.add('hidden');
             if (appContainer) appContainer.classList.remove('hidden');
+            if (loginBtn) loginBtn.classList.add('hidden');
             if (userProfile) userProfile.classList.remove('hidden');
             if (userName) userName.textContent = 'Guest User';
             currentUser = { email: 'guest@storyweaver.local', displayName: 'Guest User' };
@@ -3835,10 +4097,32 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
         }
 
         async function handleGoogleLogout() {
-            if (typeof firebase !== 'undefined' && firebase.apps.length) {
-                await firebase.auth().signOut();
-                console.log('[Auth] Signed out');
+            if (isGuestMode || (typeof firebase === 'undefined' || !firebase.apps.length || !firebase.auth().currentUser)) {
+                resetStoryView();
+                currentUser = null;
+                currentUserToken = null;
+                currentUserSettings = null;
+                providersData = {};
+                currentStoryId = '';
+                isGuestMode = false;
+                hideGuestBanner();
+                removeGuestRestrictions();
+                if (logsPollingInterval) {
+                    clearInterval(logsPollingInterval);
+                    logsPollingInterval = null;
+                }
+                document.getElementById('settings-modal')?.classList.add('hidden');
+                document.getElementById('logs-sidebar')?.classList.add('hidden');
+                document.getElementById('story-list') && (document.getElementById('story-list').innerHTML = '');
+                document.getElementById('story-display') && (document.getElementById('story-display').innerHTML = '');
+                document.getElementById('login-screen')?.classList.remove('hidden');
+                document.getElementById('app-container')?.classList.add('hidden');
+                document.getElementById('login-btn')?.classList.remove('hidden');
+                document.getElementById('user-profile')?.classList.add('hidden');
+                return;
             }
+            await firebase.auth().signOut();
+            console.log('[Auth] Signed out');
         }
 
         // Helper to fetch with Firebase Bearer Auth Token (with auto-refresh)
@@ -3928,7 +4212,7 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
                     if ((previousProvider === 'local' && getLocalServerConfig().enabled) || providersData[previousProvider]) {
                         providerSelect.value = previousProvider;
                     }
-                    onProviderChange();
+                    onProviderChange(previousProvider === 'local' ? previousModel : '');
                 }
                 if (modelSelect) {
                     if (providersData[previousProvider]?.models?.includes(previousModel)) {
@@ -3962,12 +4246,13 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
             }
         }
 
-        function onProviderChange() {
+        function onProviderChange(preferredModel = '') {
             const providerSelect = document.getElementById('provider-select');
             const modelSelect = document.getElementById('model-select');
             if (!providerSelect || !modelSelect) return;
             
             const selectedProvider = providerSelect.value;
+            const preferred = typeof preferredModel === 'string' ? preferredModel : '';
             modelSelect.innerHTML = '<option value="" disabled selected>Choose a model…</option>';
             modelSelect.disabled = false;
             clearManualModel();
@@ -3975,7 +4260,7 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
             if (status) status.textContent = '';
             
             if (selectedProvider === 'local') {
-                refreshLocalModelDropdown(modelSelect);
+                refreshLocalModelDropdown(modelSelect, preferred);
                 return;
             }
             
@@ -4050,6 +4335,7 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
         function addLocalProviderToDropdown() {
             const providerSelect = document.getElementById('provider-select');
             if (!providerSelect) return;
+            const prevModel = document.getElementById('model-select')?.value || '';
             const wasLocal = providerSelect.value === 'local';
             for (const opt of Array.from(providerSelect.options)) {
                 if (opt.value === 'local') opt.remove();
@@ -4065,11 +4351,14 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
             providerSelect.appendChild(opt);
             if (wasLocal) {
                 providerSelect.value = 'local';
-                onProviderChange();
+                onProviderChange(prevModel);
             }
         }
 
-        async function refreshLocalModelDropdown(modelSelect) {
+        let localModelRequestVersion = 0;
+
+        async function refreshLocalModelDropdown(modelSelect, preferredModel = '') {
+            const reqVersion = ++localModelRequestVersion;
             const cfg = getLocalServerConfig();
             if (!cfg.baseUrl) {
                 modelSelect.innerHTML = '<option value="" disabled selected>Local server not configured</option>';
@@ -4078,17 +4367,27 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
             modelSelect.innerHTML = '<option value="" disabled selected>Choose a model…</option>';
             try {
                 const models = await fetchLocalModels(cfg);
+                if (reqVersion !== localModelRequestVersion || document.getElementById('provider-select')?.value !== 'local') {
+                    return;
+                }
                 for (const m of models) {
                     const opt = document.createElement('option');
                     opt.value = m;
                     opt.textContent = m;
+                    if (preferredModel && m === preferredModel) opt.selected = true;
                     modelSelect.appendChild(opt);
                 }
                 if (models.length) {
                     providersData['local'] = { name: cfg.name || 'Local Server', models: models };
+                    if (preferredModel && models.includes(preferredModel)) {
+                        modelSelect.value = preferredModel;
+                    }
                 }
                 fillLocalPipelineDropdowns(models);
             } catch (e) {
+                if (reqVersion !== localModelRequestVersion || document.getElementById('provider-select')?.value !== 'local') {
+                    return;
+                }
                 if (modelSelect.options.length <= 1) {
                     const opt = document.createElement('option');
                     opt.value = 'auto';
@@ -4105,7 +4404,8 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
             ids.forEach(id => {
                 const sel = document.getElementById(id);
                 if (!sel) return;
-                const currentVal = sel.dataset.val || sel.value || '';
+                const currentVal = sel.dataset.val ?? sel.value ?? '';
+                delete sel.dataset.val;
                 sel.innerHTML = '<option value="">Default (Auto)</option>';
                 (models || []).forEach(m => {
                     const opt = document.createElement('option');
@@ -4147,12 +4447,13 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
         // Browser-direct background analysis: build the prompt server-side, run it
         // on the local model, then apply the result server-side (same parse/write
         // logic as the cloud path). Non-critical - failures never fail the turn.
-        async function runLocalAnalysis(cfg, model, baseUrl, headers, storyId, turnToken, newText, send) {
+        async function runLocalAnalysis(cfg, model, baseUrl, headers, storyId, turnToken, newText, send, signal = null) {
             try {
                 const analyzeRes = await authFetch(`/story/${encodeURIComponent(storyId)}/local-analyze`, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ new_text: newText, turn_token: turnToken })
+                    body: JSON.stringify({ new_text: newText, turn_token: turnToken }),
+                    ...(signal ? { signal } : {})
                 });
                 if (!analyzeRes.ok) return;
                 const ad = await analyzeRes.json();
@@ -4161,6 +4462,7 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
                 const anaRes = await fetch(baseUrl + '/chat/completions', {
                     method: 'POST',
                     headers: headers,
+                    ...(signal ? { signal } : {}),
                     body: JSON.stringify({
                         model: model,
                         messages: [
@@ -4215,6 +4517,7 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
             }
             const beginData = await beginRes.json();
             turnToken = beginData.turn_token || '';
+            const runId = beginData.run_id || '';
             if (!turnToken) throw new Error('Server did not return a local generation turn token.');
             const savedAudioName = beginData.audio_name || ((audioInfo && audioInfo.name) || '');
             const systemMsg = beginData.system_msg || '';
@@ -4248,8 +4551,17 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
             const rulesModel = localRulesModel || baseModel;
             const backgroundModel = localBackgroundModel || baseModel;
 
-            // Return a normalized SSE stream so the existing submitStory reader
-            // loop handles rendering, thinking, errors and the done state unchanged.
+            const abortKey = runId ? `${turnStoryId}:${runId}` : '';
+            const localAbort = new AbortController();
+            let stoppedByUser = false;
+            const abortLocalTurn = () => {
+                stoppedByUser = true;
+                if (!localAbort.aborted) localAbort.abort();
+            };
+            if (abortKey) activeLocalAborts.set(abortKey, abortLocalTurn);
+
+            // Return a normalized SSE stream immediately so submitStory streams chunks
+            // live and knows X-Story-Run-Id before generation finishes.
             let controller;
             const stream = new ReadableStream({
                 start(c) { controller = c; }
@@ -4259,169 +4571,222 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
                     controller.enqueue(new TextEncoder().encode('data: ' + JSON.stringify(obj) + '\n\n'));
                 } catch (e) {}
             };
-            const response = new Response(stream, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
-
-            send({ type: 'info', model: storyModel });
-
-            const baseUrl = cfg.baseUrl.replace(/\/+$/, '');
-            const headers = { 'Content-Type': 'application/json' };
-            if (cfg.apiKey) headers['Authorization'] = 'Bearer ' + cfg.apiKey;
-
-            let fullText = '';
-            let modelThoughts = '';
-            let sawChunk = false;
-            let rawBody = '';
-            try {
-                // Native-audio local models (gemma3, qwen2.5-omni, ...) receive the
-                // audio file directly as an input_audio part - no cloud transcription.
-                let messages;
-                if (audioInfo && audioInfo.file) {
-                    const dataUrl = await readFileAsDataURL(audioInfo.file);
-                    const base64 = (dataUrl || '').split(',')[1] || '';
-                    messages = [
-                        { role: 'system', content: systemMsg },
-                        { role: 'user', content: [
-                            { type: 'text', text: userMsg },
-                            { type: 'input_audio', input_audio: { data: base64, format: audioInfo.mime || 'audio/mpeg' } }
-                        ] }
-                    ];
-                } else {
-                    messages = [
-                        { role: 'system', content: systemMsg },
-                        { role: 'user', content: userMsg }
-                    ];
+            const response = new Response(stream, {
+                status: 200,
+                headers: {
+                    'Content-Type': 'text/event-stream',
+                    ...(runId ? { 'X-Story-Run-Id': runId } : {})
                 }
-                const streamRes = await fetch(baseUrl + '/chat/completions', {
-                    method: 'POST',
-                    headers: headers,
-                    body: JSON.stringify({
-                        model: storyModel,
-                        messages: messages,
-                        stream: true
-                    })
-                });
-                if (!streamRes.ok) {
-                    let errBody = '';
-                    try { errBody = await streamRes.text(); } catch (e) {}
-                    const hint = (audioInfo && audioInfo.file) ? ' — if this model can\'t hear audio, switch to a multimodal model (e.g. gemma3 or qwen2.5-omni) or use a cloud provider.' : '';
-                    throw new Error('Local server error (HTTP ' + streamRes.status + '): ' + (errBody || 'no response body').slice(0, 300) + hint);
-                }
-                const reader = streamRes.body.getReader();
-                const decoder = new TextDecoder();
-                let buffer = '';
-                while (true) {
-                    const { done, value } = await reader.read();
-                    if (done) break;
-                    const decoded = decoder.decode(value, { stream: true });
-                    buffer += decoded;
-                    rawBody += decoded;
-                    const lines = buffer.split('\n');
-                    buffer = lines.pop();
-                    for (const rawLine of lines) {
-                        const line = rawLine.trim();
-                        if (!line.startsWith('data:')) continue;
-                        const payloadStr = line.substring(5).trim();
-                        if (!payloadStr || payloadStr === '[DONE]') continue;
-                        let payload;
-                        try { payload = JSON.parse(payloadStr); } catch (e) { continue; }
-                        const choice = (payload.choices && payload.choices[0]) || {};
-                        const delta = choice.delta || {};
-                        const reasoning = delta.reasoning_content || delta.reasoning;
-                        if (reasoning) {
-                            modelThoughts += `<thought>${String(reasoning)}</thought>`;
-                            send({ type: 'chunk', text: '<thought>' });
-                            send({ type: 'chunk', text: String(reasoning) });
-                            send({ type: 'chunk', text: '</thought>' });
-                            sawChunk = true;
-                        }
-                        if (delta.content) {
-                            send({ type: 'chunk', text: delta.content });
-                            fullText += delta.content;
-                            sawChunk = true;
-                        }
+            });
+
+            (async () => {
+                send({ type: 'info', model: storyModel });
+
+                const baseUrl = cfg.baseUrl.replace(/\/+$/, '');
+                const headers = { 'Content-Type': 'application/json' };
+                if (cfg.apiKey) headers['Authorization'] = 'Bearer ' + cfg.apiKey;
+
+                let fullText = '';
+                let modelThoughts = '';
+                let sawChunk = false;
+                let rawBody = '';
+                let serverTurnEnded = false;
+
+                const processSseLine = (rawLine) => {
+                    const line = rawLine.trim();
+                    if (!line.startsWith('data:')) return;
+                    const payloadStr = line.substring(5).trim();
+                    if (!payloadStr || payloadStr === '[DONE]') return;
+                    let payload;
+                    try { payload = JSON.parse(payloadStr); } catch (e) { return; }
+                    const choice = (payload.choices && payload.choices[0]) || {};
+                    const delta = choice.delta || {};
+                    const reasoning = delta.reasoning_content || delta.reasoning;
+                    if (reasoning) {
+                        modelThoughts += `<thought>${String(reasoning)}</thought>`;
+                        send({ type: 'chunk', text: '<thought>' });
+                        send({ type: 'chunk', text: String(reasoning) });
+                        send({ type: 'chunk', text: '</thought>' });
+                        sawChunk = true;
                     }
-                }
-                // Fallback for servers that ignore stream:true and return one JSON body
-                if (!sawChunk && rawBody.trim()) {
-                    try {
-                        const body = JSON.parse(rawBody.trim());
-                        const content = (body.choices && body.choices[0] && body.choices[0].message && body.choices[0].message.content) || '';
-                        if (content) {
-                            send({ type: 'chunk', text: content });
-                            fullText += content;
-                            sawChunk = true;
-                        }
-                    } catch (e) {}
-                }
-
-                // Rules check on the local model (same prompt the server-side
-                // RulesEditor uses). Failure keeps the unedited text - the rules
-                // check is a refinement, never a gate.
-                modelThoughts += (fullText.match(/<(thought|think|thoughts|thaughts)\b[^>]*>[\s\S]*?<\/\1\s*>/gi) || []).join('\n');
-                let saveText = fullText;
-                if (!skipRulesCheck && beginData.rules_system_prompt && beginData.rules_prefix && saveText.trim()) {
-                    send({ type: 'finalizing', message: 'Checking rules & style...' });
-                    try {
-                        const rulesRes = await fetch(baseUrl + '/chat/completions', {
-                            method: 'POST',
-                            headers: headers,
-                            body: JSON.stringify({
-                                model: rulesModel,
-                                messages: [
-                                    { role: 'system', content: beginData.rules_system_prompt },
-                                    { role: 'user', content: beginData.rules_prefix + '=== GENERATED TEXT ===\n' + saveText }
-                                ],
-                                stream: false
-                            })
-                        });
-                        if (rulesRes.ok) {
-                            const rd = await rulesRes.json();
-                            const edited = rd.choices && rd.choices[0] && rd.choices[0].message && rd.choices[0].message.content;
-                            if (edited && edited.trim()) saveText = edited;
-                        }
-                    } catch (e) {
-                        console.warn('Local rules check failed, saving unedited text:', e);
+                    if (delta.content) {
+                        send({ type: 'chunk', text: delta.content });
+                        fullText += delta.content;
+                        sawChunk = true;
                     }
-                }
+                };
 
-                const finishRes = await authFetch(`/story/${encodeURIComponent(turnStoryId)}/local-finish`, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ text: saveText, user_input: userText, model: storyModel, error: '', audio_name: savedAudioName, turn_token: turnToken, model_thoughts: modelThoughts, regeneration })
-                });
-                const finishData = await requireJsonResponse(finishRes, 'Failed to save local generation');
-                if (!finishData.ok) throw new Error(finishData.error || 'The server could not commit the local generation.');
-                if (finishData && finishData.truncated) {
-                    send({ type: 'warning', message: 'The response may have been cut off by the model length limit.' });
-                }
-                // Background memory update on the local model too (every BATCH_SIZE-th turn).
-                if (finishData && finishData.saved) {
-                    await runLocalAnalysis(cfg, backgroundModel, baseUrl, headers, turnStoryId, turnToken, saveText, send);
-                }
-                send({ type: 'done' });
-            } catch (err) {
-                // Report the failure server-side so the pending-retry marker is set
-                // and the logged prompt is dropped.
                 try {
-                    await authFetch(`/story/${encodeURIComponent(turnStoryId)}/local-finish`, {
+                    // Native-audio local models (gemma3, qwen2.5-omni, ...) receive the
+                    // audio file directly as an input_audio part - no cloud transcription.
+                    let messages;
+                    if (audioInfo && audioInfo.file) {
+                        const dataUrl = await readFileAsDataURL(audioInfo.file);
+                        if (stoppedByUser || localAbort.signal.aborted) {
+                            send({ type: 'stopped' });
+                            serverTurnEnded = true;
+                            return;
+                        }
+                        const base64 = (dataUrl || '').split(',')[1] || '';
+                        messages = [
+                            { role: 'system', content: systemMsg },
+                            { role: 'user', content: [
+                                { type: 'text', text: userMsg },
+                                { type: 'input_audio', input_audio: { data: base64, format: audioInfo.mime || 'audio/mpeg' } }
+                            ] }
+                        ];
+                    } else {
+                        messages = [
+                            { role: 'system', content: systemMsg },
+                            { role: 'user', content: userMsg }
+                        ];
+                    }
+                    const streamRes = await fetch(baseUrl + '/chat/completions', {
+                        method: 'POST',
+                        headers: headers,
+                        signal: localAbort.signal,
+                        body: JSON.stringify({
+                            model: storyModel,
+                            messages: messages,
+                            stream: true
+                        })
+                    });
+                    if (!streamRes.ok) {
+                        let errBody = '';
+                        try { errBody = await streamRes.text(); } catch (e) {}
+                        const hint = (audioInfo && audioInfo.file) ? ' — if this model can\'t hear audio, switch to a multimodal model (e.g. gemma3 or qwen2.5-omni) or use a cloud provider.' : '';
+                        throw new Error('Local server error (HTTP ' + streamRes.status + '): ' + (errBody || 'no response body').slice(0, 300) + hint);
+                    }
+                    const reader = streamRes.body.getReader();
+                    const decoder = new TextDecoder();
+                    let buffer = '';
+                    while (true) {
+                        if (stoppedByUser || localAbort.signal.aborted) {
+                            try { await reader.cancel(); } catch (e) {}
+                            send({ type: 'stopped' });
+                            serverTurnEnded = true;
+                            return;
+                        }
+                        const { done, value } = await reader.read();
+                        if (done) break;
+                        const decoded = decoder.decode(value, { stream: true });
+                        buffer += decoded;
+                        rawBody += decoded;
+                        const lines = buffer.split('\n');
+                        buffer = lines.pop();
+                        for (const rawLine of lines) processSseLine(rawLine);
+                    }
+                    buffer += decoder.decode();
+                    if (buffer.trim()) {
+                        for (const rawLine of buffer.split('\n')) processSseLine(rawLine);
+                    }
+                    // Fallback for servers that ignore stream:true and return one JSON body
+                    if (!sawChunk && rawBody.trim()) {
+                        try {
+                            const body = JSON.parse(rawBody.trim());
+                            const content = (body.choices && body.choices[0] && body.choices[0].message && body.choices[0].message.content) || '';
+                            if (content) {
+                                send({ type: 'chunk', text: content });
+                                fullText += content;
+                                sawChunk = true;
+                            }
+                        } catch (e) {}
+                    }
+
+                    if (stoppedByUser || localAbort.signal.aborted) {
+                        send({ type: 'stopped' });
+                        serverTurnEnded = true;
+                        return;
+                    }
+
+                    // Rules check on the local model (same prompt the server-side
+                    // RulesEditor uses). Failure keeps the unedited text - the rules
+                    // check is a refinement, never a gate.
+                    modelThoughts += (fullText.match(/<(thought|think|thoughts|thaughts)\b[^>]*>[\s\S]*?<\/\1\s*>/gi) || []).join('\n');
+                    let saveText = fullText;
+                    if (!skipRulesCheck && beginData.rules_system_prompt && beginData.rules_prefix && saveText.trim()) {
+                        send({ type: 'finalizing', message: 'Checking rules & style...' });
+                        try {
+                            const rulesRes = await fetch(baseUrl + '/chat/completions', {
+                                method: 'POST',
+                                headers: headers,
+                                signal: localAbort.signal,
+                                body: JSON.stringify({
+                                    model: rulesModel,
+                                    messages: [
+                                        { role: 'system', content: beginData.rules_system_prompt },
+                                        { role: 'user', content: beginData.rules_prefix + '=== GENERATED TEXT ===\n' + saveText }
+                                    ],
+                                    stream: false
+                                })
+                            });
+                            if (rulesRes.ok) {
+                                const rd = await rulesRes.json();
+                                const edited = rd.choices && rd.choices[0] && rd.choices[0].message && rd.choices[0].message.content;
+                                if (edited && edited.trim()) saveText = edited;
+                            }
+                        } catch (e) {
+                            if (stoppedByUser || (e && e.name === 'AbortError')) throw e;
+                            console.warn('Local rules check failed, saving unedited text:', e);
+                        }
+                    }
+
+                    if (stoppedByUser || localAbort.signal.aborted) {
+                        send({ type: 'stopped' });
+                        serverTurnEnded = true;
+                        return;
+                    }
+
+                    const finishRes = await authFetch(`/story/${encodeURIComponent(turnStoryId)}/local-finish`, {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ text: '', user_input: userText, model: storyModel, error: String(err && err.message ? err.message : err).slice(0, 300), audio_name: savedAudioName, turn_token: turnToken, regeneration })
+                        body: JSON.stringify({ text: saveText, user_input: userText, model: storyModel, error: '', audio_name: savedAudioName, turn_token: turnToken, model_thoughts: modelThoughts, regeneration })
                     });
-                } catch (e) {}
-                send({ type: 'error', message: (err && err.message) || 'Local generation failed' });
-            } finally {
-                if (turnToken) {
-                    try {
-                        await authFetch(`/story/${encodeURIComponent(turnStoryId)}/local-turn-end`, {
-                            method: 'POST',
-                            headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify({ turn_token: turnToken })
-                        });
-                    } catch (e) {}
+                    const finishData = await requireJsonResponse(finishRes, 'Failed to save local generation');
+                    if (finishData && finishData.stopped) {
+                        send({ type: 'stopped' });
+                        serverTurnEnded = true;
+                        return;
+                    }
+                    if (!finishData.ok) throw new Error(finishData.error || 'The server could not commit the local generation.');
+                    if (finishData && finishData.truncated) {
+                        send({ type: 'warning', message: 'The response may have been cut off by the model length limit.' });
+                    }
+                    // Background memory update on the local model too (every BATCH_SIZE-th turn).
+                    if (finishData && finishData.saved) {
+                        await runLocalAnalysis(cfg, backgroundModel, baseUrl, headers, turnStoryId, turnToken, saveText, send, localAbort.signal);
+                    }
+                    send({ type: 'done' });
+                } catch (err) {
+                    if (stoppedByUser || (err && err.name === 'AbortError')) {
+                        send({ type: 'stopped' });
+                        serverTurnEnded = true;
+                    } else {
+                        // Report the failure server-side so the pending-retry marker is set
+                        // and the logged prompt is dropped.
+                        try {
+                            await authFetch(`/story/${encodeURIComponent(turnStoryId)}/local-finish`, {
+                                method: 'POST',
+                                headers: { 'Content-Type': 'application/json' },
+                                body: JSON.stringify({ text: '', user_input: userText, model: storyModel, error: String(err && err.message ? err.message : err).slice(0, 300), audio_name: savedAudioName, turn_token: turnToken, regeneration })
+                            });
+                        } catch (e) {}
+                        send({ type: 'error', message: (err && err.message) || 'Local generation failed' });
+                    }
+                } finally {
+                    if (abortKey) activeLocalAborts.delete(abortKey);
+                    if (turnToken && !serverTurnEnded) {
+                        try {
+                            await authFetch(`/story/${encodeURIComponent(turnStoryId)}/local-turn-end`, {
+                                method: 'POST',
+                                headers: { 'Content-Type': 'application/json' },
+                                body: JSON.stringify({ turn_token: turnToken })
+                            });
+                        } catch (e) {}
+                    }
+                    try { controller.close(); } catch (e) {}
                 }
-                try { controller.close(); } catch (e) {}
-            }
+            })();
             return response;
         }
 
@@ -4451,11 +4816,14 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
             if (document.getElementById('guest-nag-overlay')) return;
             const overlay = document.createElement('div');
             overlay.id = 'guest-nag-overlay';
+            overlay.setAttribute('role', 'dialog');
+            overlay.setAttribute('aria-modal', 'true');
+            overlay.setAttribute('aria-labelledby', 'guest-nag-title');
             overlay.style.cssText = 'position:fixed;top:0;left:0;right:0;bottom:0;background:rgba(0,0,0,0.6);z-index:10000;display:flex;align-items:center;justify-content:center;backdrop-filter:blur(4px);';
             overlay.innerHTML = `
                 <div style="background:#1c1917;border:1px solid #44403c;border-radius:16px;padding:32px;max-width:420px;width:90%;text-align:center;box-shadow:0 20px 60px rgba(0,0,0,0.5);">
-                    <div style="font-size:48px;margin-bottom:12px;">🔐</div>
-                    <h2 style="color:#fbbf24;font-size:20px;font-weight:700;margin-bottom:8px;">Unlock Full Access</h2>
+                    <div style="font-size:48px;margin-bottom:12px;" aria-hidden="true">🔐</div>
+                    <h2 id="guest-nag-title" style="color:#fbbf24;font-size:20px;font-weight:700;margin-bottom:8px;">Unlock Full Access</h2>
                     <p style="color:#a8a29e;font-size:13px;line-height:1.6;margin-bottom:20px;">
                         You're using <strong style="color:#fbbf24;">Guest Mode</strong> with limited features.<br>
                         Sign in with Google to unlock:
@@ -4522,7 +4890,7 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
             if (audioBtn) { audioBtn.disabled = false; audioBtn.style.opacity = ''; audioBtn.style.cursor = ''; audioBtn.title = 'Attach audio'; audioBtn.onclick = null; }
             ['summary', 'style', 'rules'].forEach(name => {
                 const area = document.getElementById(`${name}-textarea`);
-                if (area) { area.disabled = false; area.title = ''; }
+                if (area) { area.disabled = isGuestMode || !area.dataset.storyId; area.title = ''; }
                 document.querySelectorAll(`#tab-${name} button`).forEach(button => {
                     if (button.textContent.includes('Save')) {
                         button.disabled = false;
@@ -4601,14 +4969,14 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
 
 
 <!-- SETTINGS MODAL -->
-<div id="settings-modal" class="fixed inset-0 bg-black/70 backdrop-blur-sm z-50 flex items-center justify-center p-4 hidden">
+<div id="settings-modal" role="dialog" aria-modal="true" aria-labelledby="settings-modal-title" class="fixed inset-0 bg-black/70 backdrop-blur-sm z-50 flex items-center justify-center p-4 hidden">
     <div class="bg-stone-900 border border-stone-700 rounded-2xl max-w-lg w-full p-6 shadow-2xl space-y-5 text-stone-200 relative max-h-[90vh] overflow-y-auto thin-scroll">
         <div class="flex items-center justify-between border-b border-stone-800 pb-3">
             <div class="flex items-center gap-2">
-                <span class="text-xl">⚙️</span>
-                <h2 class="text-lg font-bold text-stone-100">Account & API Key Settings</h2>
+                <span class="text-xl" aria-hidden="true">⚙️</span>
+                <h2 id="settings-modal-title" class="text-lg font-bold text-stone-100">Account & API Key Settings</h2>
             </div>
-            <button onclick="toggleSettingsModal()" class="text-stone-400 hover:text-stone-100 p-1 text-lg">✕</button>
+            <button id="close-settings-btn" type="button" onclick="toggleSettingsModal()" aria-label="Close settings" class="text-stone-400 hover:text-stone-100 p-1 text-lg">✕</button>
         </div>
 
         <!-- Account Badge & Email -->
@@ -4728,43 +5096,43 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
                 </div>
                 <div class="grid grid-cols-2 gap-3">
                     <div>
-                        <label class="block font-medium text-stone-400 mb-1 text-[10px]">Base URL (OpenAI-style)</label>
+                        <label for="input-local-base-url" class="block font-medium text-stone-400 mb-1 text-[10px]">Base URL (OpenAI-style)</label>
                         <input type="text" id="input-local-base-url" autocomplete="off" placeholder="http://localhost:11434/v1" class="w-full bg-stone-950 border border-stone-700 rounded-lg px-3 py-2 text-stone-100 focus:outline-none focus:border-amber-500 font-mono text-xs">
                     </div>
                     <div>
-                        <label class="block font-medium text-stone-400 mb-1 text-[10px]">API Key (optional)</label>
+                        <label for="input-local-key" class="block font-medium text-stone-400 mb-1 text-[10px]">API Key (optional)</label>
                         <input type="password" id="input-local-key" autocomplete="new-password" placeholder="none needed for Ollama / LM Studio" class="w-full bg-stone-950 border border-stone-700 rounded-lg px-3 py-2 text-stone-100 focus:outline-none focus:border-amber-500 font-mono text-xs">
                     </div>
                 </div>
                 <div>
-                    <label class="block font-medium text-stone-400 mb-1 text-[10px]">Display Name (optional)</label>
+                    <label for="input-local-name" class="block font-medium text-stone-400 mb-1 text-[10px]">Display Name (optional)</label>
                     <input type="text" id="input-local-name" autocomplete="off" placeholder="My Local Models" class="w-full bg-stone-950 border border-stone-700 rounded-lg px-3 py-2 text-stone-100 focus:outline-none focus:border-amber-500 font-mono text-xs">
                 </div>
 
                 <!-- Per-task model overrides for the local server (mirrors the cloud Pipeline Model Overrides) -->
                 <div class="border-t border-stone-800 pt-3 mt-3">
-                    <label class="block font-medium text-stone-300 mb-2 text-[10px]">Local Model Overrides — pick a different model per task (leave Default to use the model selected in the provider dropdown)</label>
+                    <p class="block font-medium text-stone-300 mb-2 text-[10px]">Local Model Overrides — pick a different model per task (leave Default to use the model selected in the provider dropdown)</p>
                     <div class="grid grid-cols-2 gap-3">
                         <div>
-                            <label class="block font-medium text-stone-400 mb-1 text-[10px]">📖 Story Model</label>
+                            <label for="input-local-story-model" class="block font-medium text-stone-400 mb-1 text-[10px]">📖 Story Model</label>
                             <select id="input-local-story-model" class="w-full bg-stone-950 border border-stone-700 rounded-lg px-2 py-1.5 text-stone-100 focus:outline-none focus:border-amber-500 text-[10px]">
                                 <option value="">Default (Auto)</option>
                             </select>
                         </div>
                         <div>
-                            <label class="block font-medium text-stone-400 mb-1 text-[10px]">📝 Background Model</label>
+                            <label for="input-local-background-model" class="block font-medium text-stone-400 mb-1 text-[10px]">📝 Background Model</label>
                             <select id="input-local-background-model" class="w-full bg-stone-950 border border-stone-700 rounded-lg px-2 py-1.5 text-stone-100 focus:outline-none focus:border-amber-500 text-[10px]">
                                 <option value="">Default (Auto)</option>
                             </select>
                         </div>
                         <div>
-                            <label class="block font-medium text-stone-400 mb-1 text-[10px]">📜 Rules Model</label>
+                            <label for="input-local-rules-model" class="block font-medium text-stone-400 mb-1 text-[10px]">📜 Rules Model</label>
                             <select id="input-local-rules-model" class="w-full bg-stone-950 border border-stone-700 rounded-lg px-2 py-1.5 text-stone-100 focus:outline-none focus:border-amber-500 text-[10px]">
                                 <option value="">Default (Auto)</option>
                             </select>
                         </div>
                         <div>
-                            <label class="block font-medium text-stone-400 mb-1 text-[10px]">🎵 Audio Model (multimodal)</label>
+                            <label for="input-local-audio-model" class="block font-medium text-stone-400 mb-1 text-[10px]">🎵 Audio Model (multimodal)</label>
                             <select id="input-local-audio-model" class="w-full bg-stone-950 border border-stone-700 rounded-lg px-2 py-1.5 text-stone-100 focus:outline-none focus:border-amber-500 text-[10px]">
                                 <option value="">Default (Auto)</option>
                             </select>
@@ -4782,25 +5150,25 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
                 <p class="text-[10px] text-stone-500 mb-3">Override which AI model is used for each pipeline task. Leave as "Default" to use the system's automatic selection.</p>
                 <div class="grid grid-cols-2 gap-3">
                     <div>
-                        <label class="block font-medium text-stone-400 mb-1 text-[10px]">📖 Story Model</label>
+                        <label for="input-story-model" class="block font-medium text-stone-400 mb-1 text-[10px]">📖 Story Model</label>
                         <select id="input-story-model" class="w-full bg-stone-950 border border-stone-700 rounded-lg px-2 py-1.5 text-stone-100 focus:outline-none focus:border-amber-500 text-[10px]">
                             <option value="">Default (Auto)</option>
                         </select>
                     </div>
                     <div>
-                        <label class="block font-medium text-stone-400 mb-1 text-[10px]">📝 Background Model</label>
+                        <label for="input-background-model" class="block font-medium text-stone-400 mb-1 text-[10px]">📝 Background Model</label>
                         <select id="input-background-model" class="w-full bg-stone-950 border border-stone-700 rounded-lg px-2 py-1.5 text-stone-100 focus:outline-none focus:border-amber-500 text-[10px]">
                             <option value="">Default (Auto)</option>
                         </select>
                     </div>
                     <div>
-                        <label class="block font-medium text-stone-400 mb-1 text-[10px]">📜 Rules Model</label>
+                        <label for="input-rules-model" class="block font-medium text-stone-400 mb-1 text-[10px]">📜 Rules Model</label>
                         <select id="input-rules-model" class="w-full bg-stone-950 border border-stone-700 rounded-lg px-2 py-1.5 text-stone-100 focus:outline-none focus:border-amber-500 text-[10px]">
                             <option value="">Default (Auto)</option>
                         </select>
                     </div>
                     <div>
-                        <label class="block font-medium text-stone-400 mb-1 text-[10px]">🎵 Audio Model</label>
+                        <label for="input-audio-model" class="block font-medium text-stone-400 mb-1 text-[10px]">🎵 Audio Model</label>
                         <select id="input-audio-model" class="w-full bg-stone-950 border border-stone-700 rounded-lg px-2 py-1.5 text-stone-100 focus:outline-none focus:border-amber-500 text-[10px]">
                             <option value="">Default (Auto)</option>
                         </select>
@@ -4824,11 +5192,11 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
 </div>
 
 <!-- CONFIRM OVERRIDE MODAL -->
-<div id="confirm-override-modal" class="fixed inset-0 bg-black/80 backdrop-blur-sm z-50 flex items-center justify-center p-4 hidden">
+<div id="confirm-override-modal" role="dialog" aria-modal="true" aria-labelledby="confirm-override-title" class="fixed inset-0 bg-black/80 backdrop-blur-sm z-50 flex items-center justify-center p-4 hidden">
     <div class="bg-stone-900 border border-stone-700 rounded-2xl max-w-md w-full p-6 shadow-2xl space-y-4 text-stone-200">
         <div class="flex items-center gap-3 text-amber-500 border-b border-stone-800 pb-3">
-            <span class="text-2xl">⚠️</span>
-            <h2 class="text-lg font-bold">API Key & Override Check</h2>
+            <span class="text-2xl" aria-hidden="true">⚠️</span>
+            <h2 id="confirm-override-title" class="text-lg font-bold">API Key & Override Check</h2>
         </div>
         <p class="text-sm text-stone-300 leading-relaxed">
             You have not selected a <strong>Story Model override</strong> in Settings (⚙️). 

@@ -160,6 +160,7 @@ def test_nonstream_rejects_missing_incomplete_or_refused_output(body, match, tra
 @pytest.fixture
 def configured_user(tmp_path, monkeypatch):
     monkeypatch.setattr(main, "STORIES_DIR", str(tmp_path))
+    monkeypatch.setattr(main, "db_conn_str", "")
     monkeypatch.setattr(main, "db_firestore", None)
     monkeypatch.setattr(main, "postgres_active", False)
     monkeypatch.setattr(main, "_USER_CLIENT_CACHE", {})
