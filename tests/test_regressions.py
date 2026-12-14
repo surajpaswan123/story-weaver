@@ -854,3 +854,93 @@ def test_openai_strict_temperature_1_fallback_retries_with_explicit_1():
     resp = wrapped.chat.completions.create(model="subq-savant-1.4", messages=[{"role": "user", "content": "hi"}], temperature=0.1)
     assert resp.choices[0].message.content == "ok"
     assert seen_temps == [0.1, "<omitted>", 1]
+
+
+def test_undo_and_legacy_checkpoints_preserve_user_rules_and_style(isolated_stories, monkeypatch):
+    import zlib
+    import hashlib
+    from turn_checkpoints import TurnCheckpoints, HISTORY, dumps, digest
+
+    monkeypatch.setattr(main, "db_firestore", None)
+    user = {"uid": "rules-preserve-user", "email": "u@example.com", "is_guest": False, "is_super_admin": False}
+    main.app.dependency_overrides[main.require_authenticated_user] = lambda: user
+    main.app.dependency_overrides[main.get_current_user_id] = lambda: user["uid"]
+    try:
+        client = TestClient(main.app)
+        assert client.post("/stories/create", json={"name": "Preserve Rules"}).status_code == 200
+        story_dir = Path(main.get_story_dir("preserve-rules", uid=user["uid"], create=False))
+        (story_dir / "rules.md").write_text("Original rules", encoding="utf-8")
+        (story_dir / "characters.md").write_text("Original character", encoding="utf-8")
+
+        # Turn 1 using live checkpointing (rules.md/style.md excluded from snapshot)
+        main.save_snapshot("preserve-rules", uid=user["uid"])
+        main.append_chat_entry("preserve-rules", "user", "First prompt", uid=user["uid"])
+        main.commit_ai_turn("preserve-rules", "First AI turn.", uid=user["uid"])
+        (story_dir / "characters.md").write_text("AI updated character", encoding="utf-8")
+
+        # User edits rules.md and creates style.md AFTER the turn committed
+        assert client.put("/story/preserve-rules/rules", json={"text": "Updated world rule!"}).status_code == 200
+        assert client.put("/story/preserve-rules/style", json={"text": "Present tense first person."}).status_code == 200
+
+        # Undo must revert story/characters, NOT rules.md or style.md
+        undo_res = client.post("/story/preserve-rules/undo", json={"feedback": "Keep rules intact"})
+        assert undo_res.status_code == 200
+        assert (story_dir / "rules.md").read_text(encoding="utf-8") == "Updated world rule!"
+        assert (story_dir / "style.md").read_text(encoding="utf-8") == "Present tense first person."
+        assert (story_dir / "characters.md").read_text(encoding="utf-8") == "Original character"
+
+        # Legacy checkpoint compatibility: even if an older _turn_undo.json snapshot
+        # recorded stale rules.md / style.md before this fix, undo must still keep current edits.
+        main.append_chat_entry("preserve-rules", "user", "Legacy prompt", uid=user["uid"])
+        main.commit_ai_turn("preserve-rules", "Legacy AI turn.", uid=user["uid"])
+        story_text = (story_dir / "story.md").read_text(encoding="utf-8")
+        entries = json.loads((story_dir / "chat_log.json").read_text(encoding="utf-8"))
+        legacy_refs = {"rules.md": "STALE OLD RULE", "style.md": "STALE OLD STYLE", "characters.md": "Legacy character"}
+        raw = dumps(legacy_refs).encode("utf-8")
+        legacy_record = {
+            "version": 1,
+            "story_chars": 0,
+            "story_before": digest(""),
+            "story_after": digest(story_text),
+            "chat_count": 0,
+            "chat_before": digest(dumps([])),
+            "chat_after": digest(dumps(entries)),
+            "references": base64.b64encode(zlib.compress(raw, 3)).decode("ascii"),
+            "references_hash": hashlib.sha256(raw).hexdigest(),
+        }
+        (story_dir / HISTORY).write_text(dumps({"version": 1, "turns": [legacy_record]}), encoding="utf-8")
+
+        TurnCheckpoints(story_dir, main._atomic_write_text).undo(story_text, entries)
+        assert (story_dir / "rules.md").read_text(encoding="utf-8") == "Updated world rule!"
+        assert (story_dir / "style.md").read_text(encoding="utf-8") == "Present tense first person."
+        assert (story_dir / "characters.md").read_text(encoding="utf-8") == "Legacy character"
+    finally:
+        main.app.dependency_overrides.clear()
+
+
+def test_story_file_save_retries_and_surfaces_cloud_sync_failure(isolated_stories, monkeypatch):
+    user = {"uid": "sync-fail-user", "email": "u@example.com", "is_guest": False, "is_super_admin": False}
+    main.app.dependency_overrides[main.require_authenticated_user] = lambda: user
+    main.app.dependency_overrides[main.get_current_user_id] = lambda: user["uid"]
+    monkeypatch.setattr(main, "db_firestore", None)
+    try:
+        client = TestClient(main.app)
+        assert client.post("/stories/create", json={"name": "Sync Check"}).status_code == 200
+        calls = {"count": 0}
+        monkeypatch.setattr(main.time, "sleep", lambda _s: None)
+
+        def flaky_sync(uid, sid, title=None):
+            calls["count"] += 1
+            return calls["count"] >= 2
+
+        monkeypatch.setattr(main, "sync_story_directory_to_firestore", flaky_sync)
+        ok_res = client.put("/story/sync-check/rules", json={"text": "Retry recovered rule"})
+        assert ok_res.status_code == 200
+        assert calls["count"] == 2
+
+        monkeypatch.setattr(main, "sync_story_directory_to_firestore", lambda *a, **kw: False)
+        fail_res = client.put("/story/sync-check/style", json={"text": "Unsynced style"})
+        assert fail_res.status_code == 503
+        assert "cloud storage sync failed" in fail_res.json()["detail"].lower()
+    finally:
+        main.app.dependency_overrides.clear()

@@ -3752,6 +3752,23 @@ def get_summary(story_id: str, user_id: str = Depends(get_current_user_id)):
     with open(path, "r", encoding="utf-8") as f:
         return {"summary": f.read()}
 
+def _persist_story_edit(user_id: str, story_id: str, write_fn):
+    """Run a user story file edit under the story lock and persist it to cloud storage."""
+    with get_story_lock(story_id, user_id):
+        restore_story_directory_from_firestore(user_id, story_id)
+        result = write_fn()
+        synced = sync_story_directory_to_firestore(user_id, story_id)
+        if synced is False:
+            time.sleep(0.5)
+            synced = sync_story_directory_to_firestore(user_id, story_id)
+        if synced is False:
+            raise HTTPException(
+                status_code=503,
+                detail="Saved locally, but cloud storage sync failed. Please try saving again so your edits are preserved.",
+            )
+        return result
+
+
 class SummaryInput(BaseModel):
     summary: str = Field(max_length=1_000_000)
 
@@ -3761,11 +3778,10 @@ async def update_summary(story_id: str, input_data: SummaryInput, user_info: dic
     user_id = user_info["uid"]
     if story_turn_is_active(story_id, user_id):
         raise HTTPException(status_code=409, detail="Wait for the current generation to finish before editing the summary")
-    restore_story_directory_from_firestore(user_id, story_id)
-    path = get_summary_path(story_id, uid=user_id)
-    with get_story_lock(story_id, user_id):
+    def write_summary():
+        path = get_summary_path(story_id, uid=user_id)
         _atomic_write_text(path, clean_text(input_data.summary))
-    sync_story_directory_to_firestore(user_id, story_id)
+    _persist_story_edit(user_id, story_id, write_summary)
     return {"success": True}
 
 class TextInput(BaseModel):
@@ -3786,11 +3802,10 @@ async def update_style(story_id: str, input_data: TextInput, user_info: dict = D
     user_id = user_info["uid"]
     if story_turn_is_active(story_id, user_id):
         raise HTTPException(status_code=409, detail="Wait for the current generation to finish before editing the style")
-    restore_story_directory_from_firestore(user_id, story_id)
-    path = get_style_path(story_id, uid=user_id)
-    with get_story_lock(story_id, user_id):
+    def write_style():
+        path = get_style_path(story_id, uid=user_id)
         _atomic_write_text(path, clean_text(input_data.text))
-    sync_story_directory_to_firestore(user_id, story_id)
+    _persist_story_edit(user_id, story_id, write_style)
     return {"success": True}
 
 # --- World Rules ---
@@ -3808,11 +3823,10 @@ async def update_rules(story_id: str, input_data: TextInput, user_info: dict = D
     user_id = user_info["uid"]
     if story_turn_is_active(story_id, user_id):
         raise HTTPException(status_code=409, detail="Wait for the current generation to finish before editing the rules")
-    restore_story_directory_from_firestore(user_id, story_id)
-    path = get_rules_path(story_id, uid=user_id)
-    with get_story_lock(story_id, user_id):
+    def write_rules():
+        path = get_rules_path(story_id, uid=user_id)
         _atomic_write_text(path, clean_text(input_data.text))
-    sync_story_directory_to_firestore(user_id, story_id)
+    _persist_story_edit(user_id, story_id, write_rules)
     return {"success": True}
 
 # --- Consistency Log ---
@@ -3991,17 +4005,15 @@ async def write_story_file(
             status_code=409,
             detail="Wait for the current generation to finish before editing story files",
         )
-    restore_story_directory_from_firestore(user_id, story_id)
-    target = _resolve_story_file(story_id, filename, user_id, create_dir=True)
-    name = os.path.basename(target)
-
-    existed = os.path.isfile(target)
-    if name == "chat_log.json":
-        validate_chat_log_edit(input_data.text)
-        cleaned = input_data.text
-    else:
-        cleaned = clean_text(input_data.text)
-    with get_story_lock(story_id, user_id):
+    def write_file():
+        target = _resolve_story_file(story_id, filename, user_id, create_dir=True)
+        name = os.path.basename(target)
+        existed = os.path.isfile(target)
+        if name == "chat_log.json":
+            validate_chat_log_edit(input_data.text)
+            cleaned = input_data.text
+        else:
+            cleaned = clean_text(input_data.text)
         if name == "chat_log.json" and input_data.expected_revision is not None:
             if not os.path.isfile(target) or file_revision(target) != input_data.expected_revision:
                 raise HTTPException(status_code=409, detail="Chat history changed since you opened it. Reload the file and apply your edit to the latest history.")
@@ -4014,7 +4026,9 @@ async def write_story_file(
                 raise HTTPException(status_code=409, detail="Chat history changed since you opened it. Reload the file and apply your edit to the latest history.")
         _atomic_write_text(target, cleaned)
         revision = file_revision(target)
-    sync_story_directory_to_firestore(user_id, story_id)
+        return name, existed, cleaned, revision
+
+    name, existed, cleaned, revision = _persist_story_edit(user_id, story_id, write_file)
     print(f"[Files] {'Updated' if existed else 'Created'} {name} for story {story_id} ({len(cleaned)} chars)")
     return {
         "success": True,
@@ -4038,19 +4052,20 @@ async def delete_story_file(
             status_code=409,
             detail="Wait for the current generation to finish before deleting story files",
         )
-    restore_story_directory_from_firestore(user_id, story_id)
-    target = _resolve_story_file(story_id, filename, user_id)
-    name = os.path.basename(target)
-    if name in ("story.md", "chat_log.json"):
-        raise HTTPException(
-            status_code=400,
-            detail=f"{name} cannot be deleted here. Use the delete-turn controls on the Story tab.",
-        )
-    if not os.path.isfile(target):
-        raise HTTPException(status_code=404, detail=f"{name} does not exist in this story")
-    with get_story_lock(story_id, user_id):
+    def remove_file():
+        target = _resolve_story_file(story_id, filename, user_id)
+        name = os.path.basename(target)
+        if name in ("story.md", "chat_log.json"):
+            raise HTTPException(
+                status_code=400,
+                detail=f"{name} cannot be deleted here. Use the delete-turn controls on the Story tab.",
+            )
+        if not os.path.isfile(target):
+            raise HTTPException(status_code=404, detail=f"{name} does not exist in this story")
         os.remove(target)
-    sync_story_directory_to_firestore(user_id, story_id)
+        return name
+
+    name = _persist_story_edit(user_id, story_id, remove_file)
     print(f"[Files] Deleted {name} for story {story_id}")
     return {"success": True, "name": name, "deleted": True}
 

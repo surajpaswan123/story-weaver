@@ -13,6 +13,7 @@ HISTORY = '_turn_undo.json'
 PENDING = '_turn_undo_pending.json'
 JOURNAL = '_undo_journal.json'
 INTERNAL = {HISTORY, PENDING, JOURNAL, '_sync_meta.json', 'pending_retry.json'}
+USER_AUTHORED = {'rules.md', 'style.md'}
 MAX_REFERENCE_BYTES = 64 * 1024 * 1024
 
 
@@ -48,7 +49,7 @@ class TurnCheckpoints:
     def references(self):
         return {p.name: self.read(p.name) for p in self.folder.iterdir()
                 if p.is_file() and safe_name(p.name)
-                and p.name not in INTERNAL | {'story.md', 'chat_log.json'}}
+                and p.name not in INTERNAL | USER_AUTHORED | {'story.md', 'chat_log.json'}}
 
     def _apply(self, files):
         for name, text in files.items():
@@ -164,6 +165,9 @@ class TurnCheckpoints:
                 raise ValueError('Invalid reference file map')
         except (KeyError, ValueError, TypeError, zlib.error) as exc:
             raise CheckpointError('The reference-file backup is incomplete or damaged. Nothing was changed.') from exc
+        # Legacy backups created before USER_AUTHORED exclusion may include rules.md/style.md;
+        # never overwrite or delete user-authored rules/style when undoing or regenerating.
+        references = {name: text for name, text in references.items() if name not in USER_AUTHORED}
         changes = {name: None for name in self.references() if name not in references}
         changes.update(references)
         changes.update({'story.md': previous_story, 'chat_log.json': dumps(previous_chat),
