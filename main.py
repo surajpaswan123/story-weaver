@@ -1020,7 +1020,7 @@ def _clients_from_keys(user_keys: dict) -> dict:
                         c = OpenCodeClient(c, effort, messages_sdk, messages_output_limit)
                     elif api_format == "responses":
                         c = ResponsesClient(c, effort)
-                    elif api_format == "chat_completions" and effort:
+                    elif api_format == "chat_completions" and (kind == "openai" or effort):
                         c = ReasoningChatClient(c, effort)
                 if len(cache) >= 512:
                     cache.pop(next(iter(cache)))
@@ -2099,71 +2099,68 @@ def run_user_task_completion(system_prompt: str, user_prompt: str, user_info: di
                             return res, f"Configured/{_t}"
                     except Exception as e:
                         print(f"  [{label}] Configured {_ov_prov}/{_t} note: {e}")
-        if _ov_prov:
-            _google_style = _ov_prov in ("google", "genai")
-            _catalog_style = not _google_style  # nvidia/openrouter/groq/openai take any id
         else:
             _google_style = _tl.startswith(("gemini", "gemma", "learnlm", "imagen")) and "/" not in _t
             _catalog_style = "/" in _t  # NVIDIA NIM / OpenRouter org-prefixed ids
 
-        if _google_style:
-            # 1. Google GenAI owns bare gemini-*/gemma-* ids
-            if active_clients.get("genai_clients"):
-                for c in active_clients["genai_clients"]:
+            if _google_style:
+                # 1. Google GenAI owns bare gemini-*/gemma-* ids
+                if active_clients.get("genai_clients"):
+                    for c in active_clients["genai_clients"]:
+                        try:
+                            print(f"  [{label}] Trying user configured target GenAI/{_t}...")
+                            base_m = _t.replace(":search", "")
+                            resp = c.models.generate_content(
+                                model=base_m,
+                                contents=f"{system_prompt}\n\n{user_prompt}",
+                                config=types.GenerateContentConfig(temperature=temperature, safety_settings=SAFETY_SETTINGS),
+                            )
+                            if resp.text and resp.text.strip():
+                                return resp.text, f"Configured/{_t}"
+                        except Exception as e:
+                            print(f"  [{label}] Configured GenAI/{_t} note: {e}")
+            else:
+                # 2. OpenAI-compatible providers. Catalog-style ids live on
+                #    NVIDIA/OpenRouter/Groq; bare ids are classic OpenAI/Groq names.
+                if active_clients.get("openai_client") and not _catalog_style:
                     try:
-                        print(f"  [{label}] Trying user configured target GenAI/{_t}...")
-                        base_m = _t.replace(":search", "")
-                        resp = c.models.generate_content(
-                            model=base_m,
-                            contents=f"{system_prompt}\n\n{user_prompt}",
-                            config=types.GenerateContentConfig(temperature=temperature, safety_settings=SAFETY_SETTINGS),
-                        )
-                        if resp.text and resp.text.strip():
-                            return resp.text, f"Configured/{_t}"
+                        print(f"  [{label}] Trying user configured target OpenAI/{_t}...")
+                        kwargs = {"model": _t, "messages": messages}
+                        if not _tl.startswith("o"):
+                            kwargs["temperature"] = temperature
+                        resp = active_clients["openai_client"].chat.completions.create(**kwargs)
+                        res = resp.choices[0].message.content or ""
+                        if res.strip():
+                            return res, f"Configured/{_t}"
                     except Exception as e:
-                        print(f"  [{label}] Configured GenAI/{_t} note: {e}")
-        else:
-            # 2. OpenAI-compatible providers. Catalog-style ids live on
-            #    NVIDIA/OpenRouter/Groq; bare ids are classic OpenAI/Groq names.
-            if active_clients.get("openai_client") and not _catalog_style:
-                try:
-                    print(f"  [{label}] Trying user configured target OpenAI/{_t}...")
-                    kwargs = {"model": _t, "messages": messages}
-                    if not _tl.startswith("o"):
-                        kwargs["temperature"] = temperature
-                    resp = active_clients["openai_client"].chat.completions.create(**kwargs)
-                    res = resp.choices[0].message.content or ""
-                    if res.strip():
-                        return res, f"Configured/{_t}"
-                except Exception as e:
-                    print(f"  [{label}] Configured OpenAI/{_t} note: {e}")
+                        print(f"  [{label}] Configured OpenAI/{_t} note: {e}")
 
-            if active_clients.get("nvidia_client") and _catalog_style:
-                try:
-                    print(f"  [{label}] Trying user configured target NVIDIA/{_t}...")
-                    resp = active_clients["nvidia_client"].chat.completions.create(
-                        model=_t, messages=messages, temperature=temperature
-                    )
-                    res = resp.choices[0].message.content or ""
-                    if res.strip():
-                        return res, f"Configured/{_t}"
-                except Exception as e:
-                    print(f"  [{label}] Configured NVIDIA/{_t} note: {e}")
+                if active_clients.get("nvidia_client") and _catalog_style:
+                    try:
+                        print(f"  [{label}] Trying user configured target NVIDIA/{_t}...")
+                        resp = active_clients["nvidia_client"].chat.completions.create(
+                            model=_t, messages=messages, temperature=temperature
+                        )
+                        res = resp.choices[0].message.content or ""
+                        if res.strip():
+                            return res, f"Configured/{_t}"
+                    except Exception as e:
+                        print(f"  [{label}] Configured NVIDIA/{_t} note: {e}")
 
-            for provider_name, client_key in (("Groq", "groq_client"), ("OpenRouter", "openrouter_client")):
-                provider_client = active_clients.get(client_key)
-                if not provider_client:
-                    continue
-                try:
-                    print(f"  [{label}] Trying user configured target {provider_name}/{_t}...")
-                    resp = provider_client.chat.completions.create(
-                        model=_t, messages=messages, temperature=temperature
-                    )
-                    res = resp.choices[0].message.content or ""
-                    if res.strip():
-                        return res, f"Configured/{provider_name}/{_t}"
-                except Exception as e:
-                    print(f"  [{label}] Configured {provider_name}/{_t} note: {e}")
+                for provider_name, client_key in (("Groq", "groq_client"), ("OpenRouter", "openrouter_client")):
+                    provider_client = active_clients.get(client_key)
+                    if not provider_client:
+                        continue
+                    try:
+                        print(f"  [{label}] Trying user configured target {provider_name}/{_t}...")
+                        resp = provider_client.chat.completions.create(
+                            model=_t, messages=messages, temperature=temperature
+                        )
+                        res = resp.choices[0].message.content or ""
+                        if res.strip():
+                            return res, f"Configured/{provider_name}/{_t}"
+                    except Exception as e:
+                        print(f"  [{label}] Configured {provider_name}/{_t} note: {e}")
 
     # Fallback to Super Admin system chain when available, or user Settings keys
     # Standard and Super Admin accounts both configure providers in Settings,
@@ -6067,7 +6064,7 @@ def stream_with_fallback(system_msg: str, user_msg: str, skip_nokey_models=None,
                                 if delta.content:
                                     yield GenericChunk(delta.content)
                 gen = oa_adapter()
-                first_chunk = next(gen)
+                first_chunk = _first_stream_chunk(gen, f"OpenAI/{story_model_override}")
                 return StreamWithFirstChunk(gen, first_chunk), f"OpenAI/{story_model_override}", False
             except Exception as err:
                 print(f"  Configured OpenAI {story_model_override} failed: {err}")

@@ -179,8 +179,36 @@ class ResponsesClient:
         return getattr(self.client, name)
 
 
+def _is_temperature_unsupported_error(exc: Exception) -> bool:
+    """True when an OpenAI-compatible provider rejects the sampled temperature."""
+    msg = str(exc).lower()
+    if "temperature" not in msg:
+        return False
+    return any(marker in msg for marker in (
+        "unsupported", "must be 1", "only the default", "does not support", "not supported",
+    ))
+
+
+def _chat_completions_with_temp_fallback(completions_create, *, model, messages, stream=False, **kwargs):
+    """Call Chat Completions and retry without custom temperature if the model rejects it."""
+    try:
+        return completions_create(model=model, messages=messages, stream=stream, **kwargs)
+    except Exception as exc:
+        if "temperature" in kwargs and _is_temperature_unsupported_error(exc):
+            retry_kwargs = dict(kwargs)
+            retry_kwargs.pop("temperature", None)
+            try:
+                return completions_create(model=model, messages=messages, stream=stream, **retry_kwargs)
+            except Exception as exc2:
+                if kwargs.get("temperature") != 1 and "must be 1" in str(exc).lower():
+                    retry_one = dict(kwargs, temperature=1)
+                    return completions_create(model=model, messages=messages, stream=stream, **retry_one)
+                raise exc2
+        raise
+
+
 class ReasoningChatCompletions:
-    """Add the standard OpenAI reasoning_effort field to Chat Completions."""
+    """Add reasoning_effort and recover cleanly when models reject non-default temperature."""
 
     def __init__(self, client, reasoning_effort=""):
         self.client = client
@@ -190,7 +218,13 @@ class ReasoningChatCompletions:
         effort = kwargs.pop("reasoning_effort", None) or self.reasoning_effort
         if effort:
             kwargs["reasoning_effort"] = effort
-        return self.client.chat.completions.create(model=model, messages=messages, stream=stream, **kwargs)
+        return _chat_completions_with_temp_fallback(
+            self.client.chat.completions.create,
+            model=model,
+            messages=messages,
+            stream=stream,
+            **kwargs,
+        )
 
 
 class ReasoningChatClient:
@@ -402,7 +436,13 @@ class OpenCodeCompletions:
                              "Select a supported endpoint for this model.")
         if self.reasoning_effort and "reasoning_effort" not in kwargs:
             kwargs["reasoning_effort"] = self.reasoning_effort
-        return self.client.chat.completions.create(model=model, messages=messages, stream=stream, **kwargs)
+        return _chat_completions_with_temp_fallback(
+            self.client.chat.completions.create,
+            model=model,
+            messages=messages,
+            stream=stream,
+            **kwargs,
+        )
 
 
 class OpenCodeClient:

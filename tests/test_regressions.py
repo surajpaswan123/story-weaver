@@ -726,3 +726,131 @@ def test_background_analysis_matches_mixed_case_custom_categories(isolated_stori
     assert "Silver Watch" in (story_dir / "Main_Factions.md").read_text(encoding="utf-8")
     assert "Eclipse Tide" in (story_dir / "WorldLore.md").read_text(encoding="utf-8")
     assert "The watch gathers." in (story_dir / "summary.md").read_text(encoding="utf-8")
+
+
+def test_openai_chat_completions_recovers_from_unsupported_temperature(isolated_stories, monkeypatch):
+    import httpx
+    from openai import OpenAI
+
+    seen = []
+    def handler(request):
+        body = json.loads(request.content)
+        seen.append(body)
+        if body.get("temperature") not in (None, 1):
+            return httpx.Response(400, json={"error": {"message": "Unsupported value: 'temperature' must be 1."}})
+        return httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": "[]"}}]})
+
+    sdk = OpenAI(
+        api_key="subq-key",
+        base_url="https://api.example.com/v1",
+        max_retries=0,
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    monkeypatch.setattr(main, "db_firestore", None)
+    monkeypatch.setattr(main, "_USER_CLIENT_CACHE", {})
+    monkeypatch.setattr(main.socket, "getaddrinfo", lambda *a, **kw: [(2, 1, 6, "", ("8.8.8.8", 443))])
+    monkeypatch.setattr(main, "OpenAI", lambda **kwargs: sdk)
+
+    uid = "subq-temp-user"
+    main.save_user_keys(uid, {
+        "openai_api_key": "subq-key",
+        "openai_base_url": "https://api.example.com/v1",
+        "nvidia_api_key": "nvapi-unused",
+        "background_model": "openai::subq-savant-1.4",
+    })
+    clients = main.get_effective_ai_clients({"uid": uid, "is_super_admin": False})
+    nv_calls = []
+    class FakeNvidia:
+        class Chat:
+            class Completions:
+                @staticmethod
+                def create(**kwargs):
+                    nv_calls.append(kwargs)
+                    raise AssertionError("NVIDIA must not be called for OpenAI model")
+            completions = Completions()
+        chat = Chat()
+    clients["nvidia_client"] = FakeNvidia()
+    monkeypatch.setattr(main, "get_effective_ai_clients", lambda _u: clients)
+
+    text, used = main.run_user_task_completion(
+        "System", "User",
+        user_info={"uid": uid, "is_super_admin": False},
+        label="BA/Auto-Spawn",
+        temperature=0.2,
+    )
+    assert text == "[]"
+    assert used == "Configured/subq-savant-1.4"
+    assert len(seen) == 2
+    assert seen[0]["temperature"] == 0.2
+    assert "temperature" not in seen[1]
+    assert nv_calls == []
+
+
+def test_tagged_openai_override_never_delegates_model_id_to_nvidia(isolated_stories, monkeypatch):
+    seen_targets = []
+
+    class FakeCompletions:
+        def __init__(self, provider, succeed=False):
+            self.provider = provider
+            self.succeed = succeed
+        def create(self, **kwargs):
+            seen_targets.append((self.provider, kwargs.get("model")))
+            if not self.succeed:
+                err = RuntimeError("Error code: 400 - bad request")
+                err.status_code = 400
+                raise err
+            from types import SimpleNamespace
+            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="fallback ok"))])
+
+    class FakeClient:
+        def __init__(self, provider, succeed=False):
+            from types import SimpleNamespace
+            self.chat = SimpleNamespace(completions=FakeCompletions(provider, succeed))
+
+    monkeypatch.setattr(main, "db_firestore", None)
+    monkeypatch.setattr(main, "NVIDIA_BACKGROUND_MODELS", ["nvidia/valid-fallback"])
+    monkeypatch.setattr(main, "GROQ_MODELS", [])
+    monkeypatch.setattr(main, "OPENROUTER_FREE_MODELS", [])
+    uid = "tagged-isolation-user"
+    main.save_user_keys(uid, {"background_model": "openai::subq-savant-1.4"})
+
+    clients = {
+        "genai_clients": [],
+        "openai_client": FakeClient("openai", succeed=False),
+        "keyless_openai_client": None,
+        "nvidia_client": FakeClient("nvidia", succeed=True),
+        "groq_client": FakeClient("groq", succeed=False),
+        "openrouter_client": FakeClient("openrouter", succeed=False),
+    }
+    monkeypatch.setattr(main, "get_effective_ai_clients", lambda _u: clients)
+
+    text, used = main.run_user_task_completion(
+        "System", "User",
+        user_info={"uid": uid, "is_super_admin": False},
+        label="BA/Analysis",
+        temperature=0.7,
+    )
+    assert text == "fallback ok"
+    assert used == "UserNVIDIA/nvidia/valid-fallback"
+    assert ("openai", "subq-savant-1.4") in seen_targets
+    assert ("nvidia", "subq-savant-1.4") not in seen_targets
+    assert ("groq", "subq-savant-1.4") not in seen_targets
+    assert ("openrouter", "subq-savant-1.4") not in seen_targets
+
+
+def test_openai_strict_temperature_1_fallback_retries_with_explicit_1():
+    from types import SimpleNamespace
+    from openai_compat import ReasoningChatClient
+
+    seen_temps = []
+    class MockCompletions:
+        def create(self, *, model, messages, stream=False, **kwargs):
+            seen_temps.append(kwargs.get("temperature", "<omitted>"))
+            if kwargs.get("temperature") != 1:
+                raise RuntimeError("Error code: 400 - Unsupported value: 'temperature' must be 1.")
+            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="ok"))])
+
+    wrapped = ReasoningChatClient(SimpleNamespace(chat=SimpleNamespace(completions=MockCompletions())))
+    resp = wrapped.chat.completions.create(model="subq-savant-1.4", messages=[{"role": "user", "content": "hi"}], temperature=0.1)
+    assert resp.choices[0].message.content == "ok"
+    assert seen_temps == [0.1, "<omitted>", 1]
