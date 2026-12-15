@@ -44,7 +44,10 @@
                 if (typeof event.model_thoughts === 'string') this.thoughts = event.model_thoughts.replace(/<\/?(?:thought|think|thoughts|thaughts)\b[^>]*>/gi, '');
                 this.stage = 'finalizing';
             } else if (['thinking', 'retrying', 'finalizing', 'error', 'stopped'].includes(event.type)) this.stage = event.type;
-            else if (event.type === 'done') this.stage = 'finalizing';
+            else if (event.type === 'done') {
+                if (this.buffer) { this.append(this.buffer); this.buffer = ''; }
+                this.stage = 'finalizing';
+            }
         }
     }
 
@@ -97,8 +100,6 @@
         });
         const phaseStatus = document.createElement('div');
         phaseStatus.className = 'px-6 pb-3 text-sm text-stone-500 italic';
-        phaseStatus.setAttribute('role', 'status');
-        phaseStatus.setAttribute('aria-live', 'polite');
         phaseStatus.textContent = 'Generating...';
         const body = document.createElement('div');
         body.className = 'story-font text-lg leading-relaxed whitespace-pre-wrap px-6 pb-3';

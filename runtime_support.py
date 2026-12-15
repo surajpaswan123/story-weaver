@@ -324,10 +324,28 @@ class StoryStreamingResponse(StreamingResponse):
                 pass
 
 
-def heartbeat_stream(stream, heartbeat, interval=15, max_queue=16):
+def heartbeat_stream(stream, heartbeat, interval=15, max_queue=16, close_on_stop=True):
     """Keep idle connections alive and release the pump when a turn is stopped."""
     events = queue.Queue(maxsize=max_queue)
     stopped = threading.Event()
+    stream_closed = threading.Event()
+
+    def close_source():
+        if stream_closed.is_set():
+            return
+        close = getattr(stream, "close", None)
+        if not close:
+            stream_closed.set()
+            return
+        try:
+            close()
+            stream_closed.set()
+        except ValueError:
+            # A running generator raises ValueError from another thread; pump's
+            # finally block will retry close_source() as soon as it unwinds.
+            pass
+        except Exception:
+            stream_closed.set()
 
     def deliver(event):
         while not stopped.is_set():
@@ -346,12 +364,7 @@ def heartbeat_stream(stream, heartbeat, interval=15, max_queue=16):
         except Exception as exc:
             deliver((True, exc))
         finally:
-            close = getattr(stream, "close", None)
-            if close:
-                try:
-                    close()
-                except Exception:
-                    pass
+            close_source()
             deliver((False, None))
 
     threading.Thread(target=pump, daemon=True, name="provider-stream-reader").start()
@@ -369,3 +382,6 @@ def heartbeat_stream(stream, heartbeat, interval=15, max_queue=16):
             yield item
     finally:
         stopped.set()
+        if close_on_stop:
+            # Close blocking HTTP streams immediately on Stop instead of waiting for read timeout.
+            close_source()

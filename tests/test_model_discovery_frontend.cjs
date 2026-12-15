@@ -338,3 +338,22 @@ test('a successful catalog refresh restores the dropdown and hides manual entry'
     app.elements['model-select'].value = 'listed-model';
     assert.equal(app.context.getSelectedModel(), 'listed-model');
 });
+
+test('pipeline dropdowns strip models/ only for Google and preserve models/ for OpenRouter and OpenAI', async () => {
+    const app = setup();
+    app.elements['input-story-model'].dataset.val = 'models/llama-3';
+    app.elements['input-rules-model'].dataset.val = 'google::models/gemini-2.5-flash';
+    const done = app.load();
+    app.requests[0].resolve({ ok: true, json: async () => ({ providers: {
+        google: { name: 'Google Gemini', configured: true, models: ['models/gemini-2.5-flash'] },
+        openrouter: { name: 'OpenRouter', configured: true, models: ['models/llama-3'] },
+        openai: { name: 'OpenAI', configured: true, models: ['models/custom-endpoint'] }
+    } }) });
+    await done;
+    assert.deepEqual(
+        values(app.elements['input-story-model']),
+        ['google::gemini-2.5-flash', 'openrouter::models/llama-3', 'openai::models/custom-endpoint']
+    );
+    assert.equal(app.elements['input-story-model'].value, 'openrouter::models/llama-3');
+    assert.equal(app.elements['input-rules-model'].value, 'google::gemini-2.5-flash');
+});

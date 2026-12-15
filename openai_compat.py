@@ -47,6 +47,8 @@ def resolve_openai_endpoint(url, api_format="auto"):
             path = path[:-len(suffix)]
             detected = protocol
             break
+    if parsed.hostname == "api.anthropic.com" and not path:
+        path = "/v1"
     base_url = urlunsplit(parsed._replace(path=path))
     return base_url, detected if api_format == "auto" else api_format
 

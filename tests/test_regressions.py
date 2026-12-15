@@ -944,3 +944,527 @@ def test_story_file_save_retries_and_surfaces_cloud_sync_failure(isolated_storie
         assert "cloud storage sync failed" in fail_res.json()["detail"].lower()
     finally:
         main.app.dependency_overrides.clear()
+
+
+# ===== ROUND 2 BUGFIX REGRESSIONS =====
+
+
+def test_round2_failover_stream_expired_marker_and_lazy_switch():
+    import main
+    from types import SimpleNamespace
+
+    calls = []
+
+    class _Stream1:
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            raise RuntimeError("API key expired. Please renew the API key.")
+
+        def close(self):
+            calls.append("close1")
+
+    class _Client1:
+        class models:
+            @staticmethod
+            def generate_content_stream(**kwargs):
+                calls.append(("c1", kwargs))
+                return _Stream1()
+
+    class _Client2:
+        class models:
+            @staticmethod
+            def generate_content_stream(**kwargs):
+                calls.append(("c2", kwargs))
+                return iter([SimpleNamespace(text="chunk-from-key-2")])
+
+    fc = main.FailoverClient([_Client1(), _Client2()], "Gemini")
+    stream = fc.models.generate_content_stream(model="gemini-3-flash")
+    # Lazy open on generate_content_stream: second client is not invoked until iteration starts.
+    assert [c[0] for c in calls if isinstance(c, tuple)] == ["c1"]
+    chunks = list(stream)
+    assert [c.text for c in chunks] == ["chunk-from-key-2"]
+    assert "close1" in calls
+    stream.close()
+
+
+def test_round2_cache_provider_models_preserves_existing_on_empty_and_clears_custom(monkeypatch):
+    import main
+
+    with main._DYNAMIC_MODELS_LOCK:
+        saved = {k: dict(v) for k, v in main.DYNAMIC_PROVIDER_MODELS.items()}
+    try:
+        with main._DYNAMIC_MODELS_LOCK:
+            main.DYNAMIC_PROVIDER_MODELS["openrouter"] = {
+                "name": "OpenRouter",
+                "models": ["kept-model"],
+                "created": {},
+            }
+            main.DYNAMIC_PROVIDER_MODELS["openai"] = {
+                "name": "OpenAI",
+                "models": ["custom-model"],
+                "created": {},
+            }
+
+        main._cache_provider_models("openrouter", "OpenRouter", None)
+        main._cache_provider_models("openrouter", "OpenRouter", ("openrouter", []))
+        main._cache_provider_models("openai", "OpenAI", None)
+
+        assert main.DYNAMIC_PROVIDER_MODELS["openrouter"]["models"] == ["kept-model"]
+        assert "openai" not in main.DYNAMIC_PROVIDER_MODELS
+    finally:
+        with main._DYNAMIC_MODELS_LOCK:
+            main.DYNAMIC_PROVIDER_MODELS.clear()
+            main.DYNAMIC_PROVIDER_MODELS.update(saved)
+
+
+def test_round2_multi_key_model_discovery_merges_and_filters(monkeypatch):
+    import io
+    import json
+    import urllib.error
+    import urllib.request
+    import main
+
+    assert main._google_fetch_keys("bad-key\nAIzaOne, AIzaTwo\nAIzaOne") == ["AIzaOne", "AIzaTwo"]
+
+    def fake_urlopen(req, timeout=5):
+        auth_header = req.headers.get("Authorization") or req.headers.get("authorization")
+        if auth_header == "Bearer bad-key":
+            raise urllib.error.HTTPError(req.full_url, 401, "Unauthorized", {}, io.BytesIO(b""))
+        if auth_header == "Bearer key-one":
+            payload = {"data": [{"id": "m-shared", "created": 10}, {"id": "m-one", "created": 20}]}
+        else:
+            payload = {"data": [{"id": "m-shared", "created": 10}, {"id": "m-two", "created": 30}]}
+
+        class _Resp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return json.dumps(payload).encode("utf-8")
+
+        return _Resp()
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    res = main._fetch_bearer_live_models("openrouter", "OpenRouter", "https://example.invalid/models", "bad-key\nkey-one,key-two", "OPENROUTER_API_KEY")
+    assert res[0] == "openrouter"
+    assert [m["id"] for m in res[1]] == ["m-shared", "m-one", "m-two"]
+
+
+def test_round2_stream_with_fallback_uses_openai_and_keyless_when_configured(tmp_path, monkeypatch):
+    import main
+    from types import SimpleNamespace
+    from openai_compat import ReasoningChatClient
+
+    monkeypatch.setattr(main, "STORIES_DIR", str(tmp_path / "stories"))
+    monkeypatch.setattr(main, "db_conn_str", "")
+    monkeypatch.setattr(main, "postgres_active", False)
+    monkeypatch.setattr(main, "db_firestore", None)
+
+    def make_temp_fallback_client(tag):
+        class _Comp:
+            @staticmethod
+            def create(**kwargs):
+                if kwargs.get("temperature", 1.0) != 1.0:
+                    raise RuntimeError("Error code: 400 - Unsupported value: 'temperature' must be 1.")
+                return iter([SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content=f"hello-{tag}"), finish_reason="stop")])])
+
+        raw = SimpleNamespace(chat=SimpleNamespace(completions=_Comp()))
+        return ReasoningChatClient(raw)
+
+    monkeypatch.setattr(main, "load_user_keys", lambda uid: {"openai_api_key": "sk-test", "openai_base_url": "https://example.com/v1"})
+    monkeypatch.setattr(main, "_user_openai_models", lambda keys: ["m-primary"])
+    monkeypatch.setattr(main, "_user_openai_models_for_keyless", lambda keys: ["m-keyless"])
+
+    # Branch 2b: OpenAI client
+    monkeypatch.setattr(
+        main,
+        "get_effective_ai_clients",
+        lambda user_info: {"is_super_admin": False, "openai_client": make_temp_fallback_client("openai")},
+    )
+    stream, label, _ = main.stream_with_fallback("sys", "usr", user_info={"uid": "u1"})
+    assert label == "OpenAI/m-primary"
+    assert "hello-openai" in "".join(c.text for c in stream)
+
+    # Also verify ReasoningChatCompletions retries without custom temperature on 400 temperature=1 errors
+    temp_fallback_res = make_temp_fallback_client("temp-ok").chat.completions.create(
+        model="m-primary", messages=[{"role": "user", "content": "hi"}], temperature=0.2, stream=True
+    )
+    assert "".join(c.choices[0].delta.content for c in temp_fallback_res) == "hello-temp-ok"
+
+    # Branch 2c: Keyless OpenAI client when primary openai_client is unset
+    monkeypatch.setattr(
+        main,
+        "get_effective_ai_clients",
+        lambda user_info: {"is_super_admin": False, "keyless_openai_client": make_temp_fallback_client("keyless")},
+    )
+    stream2, label2, _ = main.stream_with_fallback("sys", "usr", user_info={"uid": "u1"})
+    assert label2 == "Mercury (Keyless API)/m-keyless"
+    assert "hello-keyless" in "".join(c.text for c in stream2)
+
+
+def test_round2_turn_checkpoints_crlf_and_case_insensitive_user_authored(tmp_path):
+    import json
+    import main
+    from turn_checkpoints import TurnCheckpoints
+
+    (tmp_path / "story.md").write_bytes(b"Turn 0 line 1\r\nTurn 0 line 2\r\n")
+    (tmp_path / "Rules.md").write_bytes(b"Rule 1\r\n")
+    (tmp_path / "characters.md").write_bytes(b"- Alice: Short brown hair.\r\n")
+    (tmp_path / "chat_log.json").write_text("[]", encoding="utf-8")
+
+    cp = TurnCheckpoints(tmp_path, main._atomic_write_text)
+    cp.begin()
+
+    orig_story = cp.read("story.md")
+    new_story = orig_story + "Turn 1 AI\r\n"
+    entries = [{"role": "user", "content": "Next"}, {"role": "assistant", "content": "Turn 1 AI"}]
+    cp.commit(orig_story, new_story, entries)
+
+    # User edits Rules.md (different casing) after commit, and legacy backup check must still protect it.
+    (tmp_path / "Rules.md").write_bytes(b"Updated rule by user\r\n")
+    (tmp_path / "characters.md").write_bytes(b"- Alice: Mutated during turn\r\n")
+
+    restored = cp.undo(new_story, entries)
+    assert restored >= 1
+    assert cp.read("story.md") == orig_story
+    assert cp.read("Rules.md") == "Updated rule by user\r\n"
+    assert cp.read("characters.md") == "- Alice: Short brown hair.\r\n"
+    assert json.loads((tmp_path / "chat_log.json").read_text(encoding="utf-8")) == []
+
+
+def test_round2_delete_story_file_blocks_case_variant_story_md(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    import main
+
+    monkeypatch.setattr(main, "STORIES_DIR", str(tmp_path / "stories"))
+    monkeypatch.setattr(main, "db_conn_str", "")
+    monkeypatch.setattr(main, "postgres_active", False)
+    monkeypatch.setattr(main, "db_firestore", None)
+
+    story_dir = main.get_story_dir("s1", uid="u_del")
+    main._atomic_write_text(str(story_dir / "story.md") if hasattr(story_dir, "joinpath") else f"{story_dir}/story.md", "Text")
+
+    main.app.dependency_overrides[main.require_authenticated_user] = lambda: {"uid": "u_del", "is_super_admin": False}
+    try:
+        client = TestClient(main.app)
+        res = client.delete("/story/s1/file/Story.md")
+        assert res.status_code == 400
+        assert "cannot be deleted here" in res.json()["detail"].lower()
+        assert (tmp_path / "stories" / "u_del" / "s1" / "story.md").exists()
+    finally:
+        main.app.dependency_overrides.clear()
+
+
+def test_round2_safe_audio_upload_name_and_sanitize_trailing_dot():
+    import main
+
+    sanitized = main.sanitize_filename("story.md.")
+    assert sanitized == "story.md"
+    assert main._safe_audio_upload_name("story.md.") == "audio-story.md.bin"
+    assert main._safe_audio_upload_name("CHAT_LOG.JSON . ") == "audio-CHAT_LOG.JSON.bin"
+    assert main._safe_audio_upload_name("scene_note.mp3") == "scene_note.mp3"
+
+
+def test_round2_background_analysis_exact_line_dedupe_and_parse_time(tmp_path, monkeypatch):
+    import os
+    import main
+
+    monkeypatch.setattr(main, "STORIES_DIR", str(tmp_path / "stories"))
+    monkeypatch.setattr(main, "db_conn_str", "")
+    monkeypatch.setattr(main, "postgres_active", False)
+    monkeypatch.setattr(main, "db_firestore", None)
+
+    sdir = main.get_story_dir("s_time", uid="default_user")
+    main._atomic_write_text(os.path.join(sdir, "story.md"), "Full story.")
+    main._atomic_write_text(
+        os.path.join(sdir, "time.md"),
+        "## Time\n\n### Day 10\n- Time: Night\n- Event: Slept at the cabin.\n",
+    )
+    main._atomic_write_text(os.path.join(sdir, "items.md"), "## Items\n")
+
+    fake_ai_output = "\n".join([
+        "## Time",
+        "### Day 1",
+        "- Time: Night",
+        "- Event: Flashback event on day one.",
+        "### Day 11",
+        "- Time: Morning",
+        "- Event: Woke at dawn.",
+        "## Items",
+        "### Weapons",
+        "- Iron Dagger: A chipped dagger. (Last: Hazel's belt)",
+        "### Empty Trailing Group",
+        "## Summary",
+        "New day summary.",
+        "## Consistency",
+        "No issues found.",
+    ])
+
+    monkeypatch.setattr(main, "auto_spawn_categories", lambda *a, **kw: [])
+    monkeypatch.setattr(main, "generate_with_fallback", lambda *a, **kw: (fake_ai_output, "MockBG"))
+    monkeypatch.setattr(main, "update_inventory", lambda *a, **kw: None)
+    monkeypatch.setattr(main, "verify_reference_files", lambda *a, **kw: None)
+
+    main.background_analysis("s_time", "Full story.", "New text", user_id="default_user", sync_cloud=False)
+
+    time_txt = open(os.path.join(sdir, "time.md"), encoding="utf-8").read()
+    assert "### Day 1\n" in time_txt
+    assert time_txt.count("- Time: Night") == 2
+    assert "### Day 11\n- Time: Morning" in time_txt
+
+    items_txt = open(os.path.join(sdir, "items.md"), encoding="utf-8").read()
+    assert "### Weapons\n- Iron Dagger" in items_txt
+    assert "Empty Trailing Group" not in items_txt
+
+    # Bare ### Day 12 resets stale time/event from Day 11
+    with open(os.path.join(sdir, "time.md"), "a", encoding="utf-8") as f:
+        f.write("\n### Day 12\n")
+    pos_str = main.parse_current_time_state("s_time", uid="default_user")
+    assert pos_str == "Current story position: Day 12"
+
+
+def test_round2_get_elements_includes_custom_categories(tmp_path, monkeypatch):
+    import os
+    from fastapi.testclient import TestClient
+    import main
+
+    monkeypatch.setattr(main, "STORIES_DIR", str(tmp_path / "stories"))
+    monkeypatch.setattr(main, "db_conn_str", "")
+    monkeypatch.setattr(main, "postgres_active", False)
+    monkeypatch.setattr(main, "db_firestore", None)
+
+    sdir = main.get_story_dir("s_cust", uid="u_elem")
+    main._atomic_write_text(os.path.join(sdir, "story.md"), "Story text")
+    main._atomic_write_text(os.path.join(sdir, "characters.md"), "- Mara: Tall.")
+    main._atomic_write_text(os.path.join(sdir, "technology.md"), "- Skyhook: Lift system.")
+
+    main.app.dependency_overrides[main.get_current_user_id] = lambda: "u_elem"
+    try:
+        client = TestClient(main.app)
+        res = client.get("/story/s_cust/elements")
+        assert res.status_code == 200
+        data = res.json()
+        assert "technology" in data
+        assert "Skyhook" in data["technology"]
+    finally:
+        main.app.dependency_overrides.clear()
+
+
+def test_round2_compact_character_keeps_user_entry_without_physical_keywords():
+    import main
+
+    src = "## Characters\n- Dr. Rumki: Keeps the archive locked.\n- Elena: Tall with bright green eyes.\n"
+    out = main.compact_character_content(src)
+    assert "- Dr. Rumki: Keeps the archive locked" in out
+    assert "- Elena: Tall with bright green eyes" in out
+
+
+def test_round2_update_inventory_null_fields_and_last_tag(tmp_path, monkeypatch):
+    import os
+    import main
+
+    monkeypatch.setattr(main, "STORIES_DIR", str(tmp_path / "stories"))
+    monkeypatch.setattr(main, "db_conn_str", "")
+    monkeypatch.setattr(main, "postgres_active", False)
+    monkeypatch.setattr(main, "db_firestore", None)
+
+    sdir = main.get_story_dir("s_inv", uid="default_user")
+    main._atomic_write_text(
+        os.path.join(sdir, "items.md"),
+        "## Items\n- Brass Key [ACTIVE]: Unlocks the cellar. (Last: Kitchen table)\n- Coin Pouch [qty: 10] [ACTIVE]: Leather pouch. (Last: Mark's pocket)\n",
+    )
+
+    mock_json = """[
+      {"item_name": "Brass Key", "change_type": "STATUS", "new_status": null, "reason": null, "new_location": "Ivy's bag"},
+      {"item_name": "Coin Pouch", "change_type": "QUANTITY", "qty_change": null, "new_qty_label": "[qty: 5]", "reason": null, "new_location": null}
+    ]"""
+    monkeypatch.setattr(main, "_call_with_full_fallback", lambda *a, **kw: (mock_json, "MockInv"))
+
+    main.update_inventory("s_inv", "Ivy pocketed the brass key and Mark spent half his coins.", user_id="default_user")
+    items_txt = open(os.path.join(sdir, "items.md"), encoding="utf-8").read()
+    assert "(Last: Ivy's bag)" in items_txt
+    assert "(Last: Kitchen table)" not in items_txt
+    assert "(Last: Mark's pocket)" in items_txt
+    assert "[qty: 5]" in items_txt
+
+
+def test_round2_verify_reference_files_null_patch_and_rejects_json_rewrite(tmp_path, monkeypatch):
+    import os
+    import main
+
+    monkeypatch.setattr(main, "STORIES_DIR", str(tmp_path / "stories"))
+    monkeypatch.setattr(main, "db_conn_str", "")
+    monkeypatch.setattr(main, "postgres_active", False)
+    monkeypatch.setattr(main, "db_firestore", None)
+
+    sdir = main.get_story_dir("s_ver", uid="default_user")
+    orig_chars = "## Characters\n- Aria: Silver-haired scout who wears a faded blue cloak everywhere she goes."
+    main._atomic_write_text(os.path.join(sdir, "story.md"), "Aria walked north.")
+    main._atomic_write_text(os.path.join(sdir, "characters.md"), orig_chars)
+
+    responses = iter([
+        ('[{"action": "replace", "find": null, "replace": null}]', "MockVer1"),
+        ('[{"action": "noop", "reason": "this JSON array must not overwrite characters.md even though it is over 50 chars"}]', "MockVer2"),
+    ])
+    monkeypatch.setattr(main, "_call_with_full_fallback", lambda *a, **kw: next(responses))
+
+    main.verify_reference_files("s_ver", user_id="default_user")
+    assert open(os.path.join(sdir, "characters.md"), encoding="utf-8").read() == orig_chars
+
+
+def test_round2_resolve_openai_endpoint_bare_anthropic_and_normalizer_thoughts():
+    import main
+    from openai_compat import resolve_openai_endpoint
+
+    assert resolve_openai_endpoint("https://api.anthropic.com") == ("https://api.anthropic.com/v1", "messages")
+    assert resolve_openai_endpoint("https://api.anthropic.com/") == ("https://api.anthropic.com/v1", "messages")
+
+    norm = main.StreamChunkNormalizer()
+    assert norm.take("<thought>\n</thought>") == "<thought>\n</thought>"
+    assert norm.take("<thought>\n</thought>") == "<thought>\n</thought>"
+    assert norm.take("Real story text here.") == "Real story text here."
+
+
+def test_round2_validate_openai_base_url_blocks_cgnat_and_nat64():
+    import pytest
+    import main
+
+    for blocked in (
+        "https://100.64.0.1/v1",
+        "https://[64:ff9b::127.0.0.1]/v1",
+        "https://[::ffff:10.0.0.1]/v1",
+    ):
+        with pytest.raises(ValueError):
+            main.validate_openai_base_url(blocked)
+
+
+def test_round2_save_user_keys_rolls_back_and_surfaces_503(tmp_path, monkeypatch):
+    import json
+    from fastapi.testclient import TestClient
+    import main
+
+    monkeypatch.setattr(main, "STORIES_DIR", str(tmp_path / "stories"))
+    monkeypatch.setattr(main, "db_conn_str", "")
+    monkeypatch.setattr(main, "postgres_active", False)
+    monkeypatch.setattr(main.time, "sleep", lambda *_: None)
+
+    initial_file = main.get_user_keys_file("u_keys")
+    main._atomic_write_json(initial_file, {"gemini_api_key": "AIzaOriginalKey1234567890"}, indent=2)
+
+    class _BadDoc:
+        def set(self, *args, **kwargs):
+            raise RuntimeError("Firestore unreachable")
+
+    class _FakeFS:
+        def collection(self, *_):
+            return self
+
+        def document(self, *_):
+            return _BadDoc()
+
+    monkeypatch.setattr(main, "db_firestore", _FakeFS())
+    main.app.dependency_overrides[main.require_authenticated_user] = lambda: {"uid": "u_keys", "is_super_admin": False}
+    try:
+        client = TestClient(main.app)
+        res = client.post("/api/user/settings", json={"gemini_api_key": "AIzaReplacementKey999999"})
+        assert res.status_code == 503
+        assert json.loads(open(initial_file, encoding="utf-8").read())["gemini_api_key"] == "AIzaOriginalKey1234567890"
+    finally:
+        main.app.dependency_overrides.clear()
+
+
+def test_round2_list_stories_postgres_title_and_deleted_cache_drop(tmp_path, monkeypatch):
+    import os
+    import psycopg2
+    from fastapi.testclient import TestClient
+    import main
+
+    monkeypatch.setattr(main, "STORIES_DIR", str(tmp_path / "stories"))
+    monkeypatch.setattr(main, "db_conn_str", "postgresql://fake")
+    monkeypatch.setattr(main, "postgres_active", True)
+    monkeypatch.setattr(main, "db_firestore", None)
+
+    d1 = main.get_story_dir("s_live", uid="u_pg")
+    main._atomic_write_text(os.path.join(d1, "story.md"), "Live story")
+    main._atomic_write_json(os.path.join(d1, main.SYNC_META_FILE), {"storage": "postgres", "pending_upload": False})
+
+    d2 = main.get_story_dir("s_deleted_remotely", uid="u_pg")
+    main._atomic_write_text(os.path.join(d2, "story.md"), "Stale deleted story")
+    main._atomic_write_json(os.path.join(d2, main.SYNC_META_FILE), {"storage": "postgres", "pending_upload": False})
+
+    class _FakeCur:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def execute(self, *args, **kwargs):
+            pass
+
+        def fetchall(self):
+            return [("s_live", "My Postgres Title", 1234.5, 42)]
+
+    class _FakeConn:
+        def cursor(self):
+            return _FakeCur()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(psycopg2, "connect", lambda *a, **kw: _FakeConn())
+    main.app.dependency_overrides[main.get_current_user_id] = lambda: "u_pg"
+    try:
+        client = TestClient(main.app)
+        res = client.get("/stories")
+        assert res.status_code == 200
+        stories = res.json()["stories"]
+        assert [s["id"] for s in stories] == ["s_live"]
+        assert stories[0]["name"] == "My Postgres Title"
+    finally:
+        main.app.dependency_overrides.clear()
+
+
+def test_round2_jwt_urlsafe_b64decode_respects_allow_unverified(monkeypatch):
+    import base64
+    import json
+    import main
+
+    # Subject carefully chosen so its base64url encoding contains '-' and '_' characters.
+    payload_bytes = json.dumps({"sub": "user?>?>_id_123"}).encode("utf-8")
+    b64url = base64.urlsafe_b64encode(payload_bytes).decode("ascii").rstrip("=")
+    assert "-" in b64url or "_" in b64url
+    token = f"Bearer header.{b64url}.sig"
+
+    monkeypatch.setattr(main, "firebase_initialized", False)
+    monkeypatch.setattr(main, "IS_PUBLIC_DEPLOYMENT", False)
+    monkeypatch.setattr(main, "ALLOW_UNVERIFIED_JWT", True)
+    assert main.get_current_user_id(request=None, authorization=token) == "user?>?>_id_123"
+
+    monkeypatch.setattr(main, "ALLOW_UNVERIFIED_JWT", False)
+    assert main.get_current_user_id(request=None, authorization=token) == "default_user"
+
+
+def test_round2_heartbeat_stream_closes_source_on_stop():
+    from runtime_support import heartbeat_stream
+
+    closed = []
+
+    class _ClosingStream:
+        def __iter__(self):
+            yield "item-1"
+            yield "item-2"
+
+        def close(self):
+            closed.append(True)
+
+    it = heartbeat_stream(_ClosingStream(), "__hb__", interval=0.05, close_on_stop=True)
+    assert next(it) == "item-1"
+    it.close()
+    assert closed == [True]
+

@@ -6,6 +6,7 @@ prefixes rather than storing a complete book copy for every turn.
 import base64
 import hashlib
 import json
+import os
 import zlib
 from pathlib import Path
 
@@ -14,6 +15,10 @@ PENDING = '_turn_undo_pending.json'
 JOURNAL = '_undo_journal.json'
 INTERNAL = {HISTORY, PENDING, JOURNAL, '_sync_meta.json', 'pending_retry.json'}
 USER_AUTHORED = {'rules.md', 'style.md'}
+INTERNAL_CF = {name.casefold() for name in INTERNAL}
+USER_AUTHORED_CF = {name.casefold() for name in USER_AUTHORED}
+STORY_CHAT_CF = {'story.md', 'chat_log.json'}
+_EXCLUDED_REF_CF = INTERNAL_CF | USER_AUTHORED_CF | STORY_CHAT_CF
 MAX_REFERENCE_BYTES = 64 * 1024 * 1024
 
 
@@ -44,12 +49,16 @@ class TurnCheckpoints:
         path = self.folder / name
         if path.is_symlink():
             raise CheckpointError('A story file is a symbolic link; refusing to overwrite it.')
-        return path.read_text(encoding='utf-8') if path.is_file() else default
+        if not path.is_file():
+            return default
+        # Preserve exact line endings so CRLF files keep matching digests and offsets.
+        with open(path, 'r', encoding='utf-8', newline='') as handle:
+            return handle.read()
 
     def references(self):
         return {p.name: self.read(p.name) for p in self.folder.iterdir()
                 if p.is_file() and safe_name(p.name)
-                and p.name not in INTERNAL | USER_AUTHORED | {'story.md', 'chat_log.json'}}
+                and p.name.casefold() not in _EXCLUDED_REF_CF}
 
     def _apply(self, files):
         for name, text in files.items():
@@ -59,7 +68,7 @@ class TurnCheckpoints:
                 self.write_text(str(self.folder / name), text)
 
     def _validate(self, files):
-        if not isinstance(files, dict) or any(not safe_name(n) or n == JOURNAL
+        if not isinstance(files, dict) or any(not safe_name(n) or n.casefold() == JOURNAL.casefold()
                 or (t is not None and not isinstance(t, str)) for n, t in files.items()):
             raise CheckpointError('Invalid file-operation journal.')
 
@@ -160,15 +169,19 @@ class TurnCheckpoints:
                 raise ValueError('Backup checksum mismatch')
             references = json.loads(raw)
             if not isinstance(references, dict) or any(not safe_name(n)
-                    or n in INTERNAL | {'story.md', 'chat_log.json'} or not isinstance(t, str)
+                    or n.casefold() in INTERNAL_CF | STORY_CHAT_CF or not isinstance(t, str)
                     for n, t in references.items()):
                 raise ValueError('Invalid reference file map')
         except (KeyError, ValueError, TypeError, zlib.error) as exc:
             raise CheckpointError('The reference-file backup is incomplete or damaged. Nothing was changed.') from exc
         # Legacy backups created before USER_AUTHORED exclusion may include rules.md/style.md;
         # never overwrite or delete user-authored rules/style when undoing or regenerating.
-        references = {name: text for name, text in references.items() if name not in USER_AUTHORED}
-        changes = {name: None for name in self.references() if name not in references}
+        references = {name: text for name, text in references.items() if name.casefold() not in USER_AUTHORED_CF}
+        ref_keys_cf = {name.casefold() for name in references}
+        changes = {
+            name: None for name in self.references()
+            if (name.casefold() not in ref_keys_cf if os.name == 'nt' else name not in references)
+        }
         changes.update(references)
         changes.update({'story.md': previous_story, 'chat_log.json': dumps(previous_chat),
                         HISTORY: dumps({'version': 1, 'turns': turns[:-1]}), PENDING: None,

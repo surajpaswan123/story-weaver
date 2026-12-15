@@ -49,17 +49,22 @@ function populatePipelineModelDropdowns(providers = {}) {
             let currentVal = sel.dataset.val ?? sel.value ?? '';
             delete sel.dataset.val;
             // Normalize legacy bare values to their tagged form when unambiguous:
-            // a bare id that exists under exactly one provider group gets tagged.
+            // Strip Google's `models/` prefix only for Google providers; keep `models/...` intact for OpenRouter/OpenAI/others.
+            const normalizeId = (providerKey, idVal) => (providerKey === 'google' || providerKey === 'genai') ? String(idVal).replace(/^models\//, '') : String(idVal);
             const findOwners = (bareId) => {
                 const owners = [];
                 for (const g of groups) {
-                    if (g.models.some(m => m.replace('models/', '') === bareId)) owners.push(g.provider);
+                    if (g.models.some(m => normalizeId(g.provider, m) === normalizeId(g.provider, bareId))) owners.push(g.provider);
                 }
                 return owners;
             };
             if (currentVal && !currentVal.includes('::')) {
                 const owners = findOwners(currentVal);
-                if (owners.length === 1) currentVal = `${owners[0]}::${currentVal}`;
+                if (owners.length === 1) currentVal = `${owners[0]}::${normalizeId(owners[0], currentVal)}`;
+            } else if (currentVal && currentVal.includes('::')) {
+                const sepIdx = currentVal.indexOf('::');
+                const prov = currentVal.slice(0, sepIdx);
+                currentVal = `${prov}::${normalizeId(prov, currentVal.slice(sepIdx + 2))}`;
             }
             sel.innerHTML = '<option value="">Default (Auto / System Recommended)</option>';
 
@@ -67,7 +72,7 @@ function populatePipelineModelDropdowns(providers = {}) {
                 const og = document.createElement('optgroup');
                 og.label = g.label;
                 g.models.forEach(m => {
-                    const clean = m.replace('models/', '');
+                    const clean = normalizeId(g.provider, m);
                     const opt = document.createElement('option');
                     opt.value = `${g.provider}::${clean}`;
                     opt.textContent = clean;
@@ -102,7 +107,16 @@ const KEY_PLACEHOLDERS = {
     nvidia: 'nvapi-...'
 };
 
-function keyRowTemplate(placeholder, index, total) {
+const KEY_PROVIDER_NAMES = {
+    gemini: 'Google GenAI',
+    openai: 'OpenAI',
+    openrouter: 'OpenRouter',
+    groq: 'Groq',
+    nvidia: 'NVIDIA NIM'
+};
+
+function keyRowTemplate(placeholder, index, total, provider = '') {
+    const providerName = KEY_PROVIDER_NAMES[provider] || 'Provider';
     const row = document.createElement('div');
     row.className = 'flex items-center gap-2';
     const input = document.createElement('input');
@@ -110,17 +124,23 @@ function keyRowTemplate(placeholder, index, total) {
     input.autocomplete = 'new-password';
     input.placeholder = placeholder;
     input.className = 'key-input flex-1 bg-stone-950 border border-stone-700 rounded-lg px-3 py-2 text-stone-100 focus:outline-none focus:border-amber-500 font-mono text-xs';
-    input.setAttribute('aria-label', `API key ${index + 1} of ${total || '?'}`);
+    input.setAttribute('aria-label', `${providerName} API key ${index + 1} of ${total || 1}`);
     const removeBtn = document.createElement('button');
     removeBtn.type = 'button';
     removeBtn.className = 'remove-key-btn text-stone-500 hover:text-red-400 px-1.5 py-1 text-sm font-bold transition-colors';
     removeBtn.textContent = '✕';
     removeBtn.title = 'Remove this key before saving';
-    removeBtn.setAttribute('aria-label', `Remove API key ${index + 1}`);
+    removeBtn.setAttribute('aria-label', `Remove ${providerName} API key ${index + 1}`);
     removeBtn.addEventListener('click', () => {
         const listEl = row.closest('.keylist');
+        const providerKey = listEl?.dataset?.provider || provider;
+        const nextInput = row.nextElementSibling?.querySelector?.('.key-input');
+        const prevInput = row.previousElementSibling?.querySelector?.('.key-input');
         row.remove();
         renumberKeyRows(listEl);
+        const focusTarget = nextInput || prevInput || listEl?.querySelector('.key-input') ||
+            document.querySelector(`.add-key-btn[data-provider="${providerKey}"]`);
+        focusTarget?.focus();
     });
     row.appendChild(input);
     row.appendChild(removeBtn);
@@ -129,12 +149,13 @@ function keyRowTemplate(placeholder, index, total) {
 
 function renumberKeyRows(listEl) {
     if (!listEl) return;
+    const providerName = KEY_PROVIDER_NAMES[listEl.dataset?.provider] || 'Provider';
     const rows = [...listEl.querySelectorAll('.flex')];
     rows.forEach((r, i) => {
         const inp = r.querySelector('.key-input');
         const btn = r.querySelector('.remove-key-btn');
-        if (inp) inp.setAttribute('aria-label', `API key ${i + 1} of ${rows.length}`);
-        if (btn) btn.setAttribute('aria-label', `Remove API key ${i + 1}`);
+        if (inp) inp.setAttribute('aria-label', `${providerName} API key ${i + 1} of ${rows.length}`);
+        if (btn) btn.setAttribute('aria-label', `Remove ${providerName} API key ${i + 1}`);
     });
 }
 
@@ -157,7 +178,7 @@ function renderKeyList(listId, maskedKeys, defaultPlaceholder) {
         hint.textContent = 'Type in a new field below to replace all saved keys, or leave empty to keep them.';
         listEl.appendChild(hint);
     }
-    const row = keyRowTemplate(ph, existingCount, existingCount + 1);
+    const row = keyRowTemplate(ph, 0, 1, provider);
     listEl.appendChild(row);
     listEl.classList.add('keylist');
 }
@@ -192,11 +213,18 @@ function openAIBaseUrlRowTemplate(value, index, total) {
     removeBtn.setAttribute('aria-label', `Remove API-key base URL ${index + 1}`);
     removeBtn.addEventListener('click', () => {
         const listEl = row.closest('#openai-base-url-list');
+        const nextRow = row.nextElementSibling;
+        const prevRow = row.previousElementSibling;
         row.remove();
         if (listEl && !listEl.querySelector('.base-url-input')) {
             listEl.appendChild(openAIBaseUrlRowTemplate('', 0, 1));
         }
         renumberOpenAIBaseUrlRows(listEl);
+        const focusTarget = (nextRow?.isConnected && nextRow.querySelector('.base-url-input')) ||
+            (prevRow?.isConnected && prevRow.querySelector('.base-url-input')) ||
+            listEl?.querySelector('.base-url-input') ||
+            document.querySelector('.add-base-url-btn');
+        focusTarget?.focus();
     });
 
     row.appendChild(input);
@@ -265,11 +293,18 @@ function keylessOpenAIBaseUrlRowTemplate(value, index, total) {
     removeBtn.setAttribute('aria-label', `Remove keyless API base URL ${index + 1}`);
     removeBtn.addEventListener('click', () => {
         const listEl = row.closest('#openai-keyless-base-url-list');
+        const nextRow = row.nextElementSibling;
+        const prevRow = row.previousElementSibling;
         row.remove();
         if (listEl && !listEl.querySelector('.keyless-base-url-input')) {
             listEl.appendChild(keylessOpenAIBaseUrlRowTemplate('', 0, 1));
         }
         renumberKeylessOpenAIBaseUrlRows(listEl);
+        const focusTarget = (nextRow?.isConnected && nextRow.querySelector('.keyless-base-url-input')) ||
+            (prevRow?.isConnected && prevRow.querySelector('.keyless-base-url-input')) ||
+            listEl?.querySelector('.keyless-base-url-input') ||
+            document.querySelector('.add-keyless-base-url-btn');
+        focusTarget?.focus();
     });
 
     row.appendChild(input);
@@ -322,7 +357,7 @@ document.addEventListener('click', (e) => {
     if (!listEl) return;
     const count = listEl.querySelectorAll('.key-input').length;
     if (count >= 10) return;  // sanity cap
-    listEl.appendChild(keyRowTemplate(KEY_PLACEHOLDERS[provider] || '', count, count + 1));
+    listEl.appendChild(keyRowTemplate(KEY_PLACEHOLDERS[provider] || '', count, count + 1, provider));
     renumberKeyRows(listEl);
     const inputs = listEl.querySelectorAll('.key-input');
     inputs[inputs.length - 1]?.focus();
@@ -367,6 +402,7 @@ async function fetchUserSettings() {
         }
         renderUserSettingsUI();
         await loadProvidersAndModels();
+        if (requestVersion !== settingsRequestVersion) return;
         populateLocalPipelineModelDropdowns();
     } catch (e) {
         if (requestVersion !== settingsRequestVersion) return;
@@ -451,6 +487,13 @@ function renderUserSettingsUI() {
     }
 
     // Local per-task model overrides
+    for (const id of ['input-local-story-model', 'input-local-background-model', 'input-local-rules-model', 'input-local-audio-model']) {
+        const sel = document.getElementById(id);
+        if (!sel) continue;
+        if (!masked.local_enabled || !masked.local_base_url) {
+            sel.innerHTML = '<option value="">Default (Auto)</option>';
+        }
+    }
     if (document.getElementById('input-local-story-model')) document.getElementById('input-local-story-model').dataset.val = masked.local_story_model || '';
     if (document.getElementById('input-local-background-model')) document.getElementById('input-local-background-model').dataset.val = masked.local_background_model || '';
     if (document.getElementById('input-local-rules-model')) document.getElementById('input-local-rules-model').dataset.val = masked.local_rules_model || '';
@@ -458,25 +501,75 @@ function renderUserSettingsUI() {
 }
 
 let _settingsModalOpener = null;
+let _overrideModalOpener = null;
+let _guestNagOpener = null;
+let _logsDrawerOpener = null;
 
 function _getModalFocusableElements(modal) {
     return [...modal.querySelectorAll('a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])')]
         .filter(el => el.offsetParent !== null);
 }
 
-function toggleSettingsModal() {
+function _restoreFocusTarget(opener, fallbackEl = null) {
+    const candidate = (opener && opener.isConnected && !opener.disabled) ? opener : fallbackEl;
+    if (candidate && candidate.isConnected && !candidate.disabled && typeof candidate.focus === 'function') {
+        candidate.focus();
+    }
+}
+
+function _trapModalTab(modal, e) {
+    const focusables = _getModalFocusableElements(modal);
+    if (!focusables.length) return;
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    if (!modal.contains(document.activeElement)) {
+        e.preventDefault();
+        (e.shiftKey ? last : first).focus();
+        return;
+    }
+    if (e.shiftKey && document.activeElement === first) {
+        e.preventDefault();
+        last.focus();
+    } else if (!e.shiftKey && document.activeElement === last) {
+        e.preventDefault();
+        first.focus();
+    }
+}
+
+function openConfirmOverrideModal(modal) {
+    if (!modal) return;
+    _overrideModalOpener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    modal.classList.remove('hidden');
+    const noBtn = document.getElementById('confirm-override-no');
+    const focusables = _getModalFocusableElements(modal);
+    (noBtn || focusables[0] || modal).focus();
+}
+
+function closeConfirmOverrideModal(restoreFocus = true) {
+    const modal = document.getElementById('confirm-override-modal');
+    if (modal) modal.classList.add('hidden');
+    const opener = _overrideModalOpener;
+    _overrideModalOpener = null;
+    if (restoreFocus) _restoreFocusTarget(opener);
+    return opener;
+}
+
+function toggleSettingsModal(explicitOpener = null) {
     const modal = document.getElementById('settings-modal');
     if (!modal) return;
     const willOpen = modal.classList.contains('hidden');
     modal.classList.toggle('hidden');
     if (willOpen) {
-        _settingsModalOpener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+        _settingsModalOpener = explicitOpener instanceof HTMLElement
+            ? explicitOpener
+            : (document.activeElement instanceof HTMLElement ? document.activeElement : null);
         fetchUserSettings();
         const focusables = _getModalFocusableElements(modal);
         (modal.querySelector('#close-settings-btn') || focusables[0])?.focus();
-    } else if (_settingsModalOpener && typeof _settingsModalOpener.focus === 'function') {
-        _settingsModalOpener.focus();
+    } else {
+        const opener = _settingsModalOpener;
         _settingsModalOpener = null;
+        _restoreFocusTarget(opener, document.getElementById('open-settings-btn'));
     }
 }
 
@@ -484,32 +577,31 @@ document.addEventListener('keydown', (e) => {
     const settingsModal = document.getElementById('settings-modal');
     const overrideModal = document.getElementById('confirm-override-modal');
     const guestNag = document.getElementById('guest-nag-overlay');
+    const logsSidebar = document.getElementById('logs-sidebar');
     if (e.key === 'Escape') {
         if (overrideModal && !overrideModal.classList.contains('hidden')) {
-            overrideModal.classList.add('hidden');
+            closeConfirmOverrideModal(true);
             return;
         }
         if (guestNag) {
-            guestNag.remove();
+            if (typeof closeGuestNagDialog === 'function') closeGuestNagDialog(true);
+            else guestNag.remove();
             return;
         }
         if (settingsModal && !settingsModal.classList.contains('hidden')) {
             toggleSettingsModal();
             return;
         }
-    }
-    if (e.key === 'Tab' && settingsModal && !settingsModal.classList.contains('hidden')) {
-        const focusables = _getModalFocusableElements(settingsModal);
-        if (!focusables.length) return;
-        const first = focusables[0];
-        const last = focusables[focusables.length - 1];
-        if (e.shiftKey && document.activeElement === first) {
-            e.preventDefault();
-            last.focus();
-        } else if (!e.shiftKey && document.activeElement === last) {
-            e.preventDefault();
-            first.focus();
+        if (logsSidebar && !logsSidebar.classList.contains('hidden')) {
+            toggleLogsSidebar();
+            return;
         }
+    }
+    if (e.key === 'Tab') {
+        const activeModal = (overrideModal && !overrideModal.classList.contains('hidden') && overrideModal) ||
+            guestNag ||
+            (settingsModal && !settingsModal.classList.contains('hidden') && settingsModal);
+        if (activeModal) _trapModalTab(activeModal, e);
     }
 });
 
@@ -566,7 +658,7 @@ async function saveUserSettings(e) {
 
     // Invalidate any request made with the previous saved connection, including
     // one still in flight while the settings POST is being processed.
-    settingsRequestVersion++;
+    const saveVersion = ++settingsRequestVersion;
     invalidateProviderModels();
 
     try {
@@ -576,12 +668,13 @@ async function saveUserSettings(e) {
             body: JSON.stringify(payload)
         });
         const data = await res.json().catch(() => ({}));
+        if (saveVersion !== settingsRequestVersion) return;
         if (!res.ok) throw new Error(data.detail || `Settings request failed (HTTP ${res.status})`);
 
         if (msg) {
             msg.className = 'text-xs text-emerald-400 font-medium py-1';
             msg.textContent = '✅ API keys saved successfully!';
-            setTimeout(() => { msg.textContent = ''; }, 3500);
+            setTimeout(() => { if (saveVersion === settingsRequestVersion) msg.textContent = ''; }, 3500);
         }
 
         // Clear secret key inputs after saving; keep non-secret fields intact until fetchUserSettings() refreshes.
@@ -591,9 +684,13 @@ async function saveUserSettings(e) {
 
         await fetchUserSettings();
     } catch (err) {
+        if (saveVersion !== settingsRequestVersion) return;
         if (msg) {
             msg.className = 'text-xs text-red-400 font-medium py-1';
             msg.textContent = `❌ Error saving settings: ${err.message}`;
+        }
+        if (typeof announceToScreenReader === 'function') {
+            announceToScreenReader(`Error saving settings: ${err.message}`);
         }
         await loadProvidersAndModels();
     } finally {
@@ -663,19 +760,29 @@ let logsPollingInterval = null;
 
         function toggleLogsSidebar() {
             const sidebar = document.getElementById('logs-sidebar');
+            const toggleBtn = document.getElementById('toggle-logs-btn');
             if (!sidebar) return;
+            const willOpen = sidebar.classList.contains('hidden');
+            if (willOpen) {
+                _logsDrawerOpener = document.activeElement instanceof HTMLElement ? document.activeElement : toggleBtn;
+            }
             sidebar.classList.toggle('hidden');
+            if (toggleBtn) toggleBtn.setAttribute('aria-expanded', willOpen ? 'true' : 'false');
 
-            if (!sidebar.classList.contains('hidden')) {
+            if (willOpen) {
                 fetchLogs();
                 if (!logsPollingInterval) {
                     logsPollingInterval = setInterval(fetchLogs, 2000);
                 }
+                (document.getElementById('close-logs-btn') || sidebar).focus();
             } else {
                 if (logsPollingInterval) {
                     clearInterval(logsPollingInterval);
                     logsPollingInterval = null;
                 }
+                const opener = _logsDrawerOpener;
+                _logsDrawerOpener = null;
+                _restoreFocusTarget(opener, toggleBtn);
             }
         }
 
@@ -949,7 +1056,7 @@ let logsPollingInterval = null;
     <a href="#user-input" class="sr-only focus-visible-skip">Skip to story input</a>
 
     <!-- MANDATORY LOGIN OVERLAY -->
-    <div id="login-screen" role="dialog" aria-modal="true" aria-labelledby="login-screen-title" class="fixed inset-0 bg-stone-950/95 backdrop-blur-md z-50 flex items-center justify-center p-4">
+    <div id="login-screen" role="dialog" aria-modal="true" aria-labelledby="login-screen-title" tabindex="-1" class="fixed inset-0 bg-stone-950/95 backdrop-blur-md z-50 flex items-center justify-center p-4">
         <div class="max-w-md w-full bg-stone-900 border border-stone-800 rounded-2xl shadow-2xl p-8 text-center text-stone-100 flex flex-col items-center">
             <div class="w-16 h-16 bg-amber-500/10 border border-amber-500/20 rounded-2xl flex items-center justify-center mb-6 shadow-inner">
                 <span class="text-3xl" aria-hidden="true">📖</span>
@@ -967,7 +1074,7 @@ let logsPollingInterval = null;
                 <span>👤</span> Continue as Guest (Local Workspace)
             </button>
 
-            <div id="login-error-msg" class="text-xs text-red-400 mt-3 font-medium text-center hidden p-2 bg-red-950/40 border border-red-800/50 rounded-lg max-w-full break-words"></div>
+            <div id="login-error-msg" role="alert" aria-live="assertive" class="text-xs text-red-400 mt-3 font-medium text-center hidden p-2 bg-red-950/40 border border-red-800/50 rounded-lg max-w-full break-words"></div>
 
             <p class="text-xs text-stone-500 mt-4 flex items-center justify-center gap-1">
                 <span>🔒</span> Secure Authentication powered by Firebase
@@ -1029,7 +1136,7 @@ let logsPollingInterval = null;
                         class="hidden text-xs bg-stone-700 hover:bg-stone-600 text-stone-200 px-2 py-1 rounded transition-colors">
                         <span aria-hidden="true">⚡</span> Analyze Now
                     </button>
-                    <button id="toggle-logs-btn" onclick="toggleLogsSidebar()" aria-label="Toggle Server Logs Sidebar"
+                    <button id="toggle-logs-btn" onclick="toggleLogsSidebar()" aria-label="Toggle Server Logs Sidebar" aria-expanded="false" aria-controls="logs-sidebar"
                         class="text-xs bg-stone-700 hover:bg-stone-600 text-stone-200 px-2.5 py-1 rounded transition-colors flex items-center gap-1.5 shadow-sm">
                         <span aria-hidden="true">📋</span> Logs
                     </button>
@@ -1125,7 +1232,7 @@ let logsPollingInterval = null;
                             class="w-full p-4 rounded-lg border border-stone-300 focus:outline-none focus:ring-2 focus:ring-stone-500 resize-none bg-white text-sm story-font leading-relaxed"
                             rows="14" placeholder="Summary will appear here after the AI generates content..."
                             aria-label="Story summary text, editable"></textarea>
-                        <div id="summary-status" class="text-xs text-stone-400 mt-1 text-center"></div>
+                        <div id="summary-status" role="status" aria-live="polite" class="text-xs text-stone-400 mt-1 text-center"></div>
                     </div>
                 </div>
 
@@ -1156,7 +1263,7 @@ Tone: Dark fantasy with moments of humor
 Dialogue: Natural, no formal speech unless royal
 Descriptions: Focus on sensory details, especially sound and smell
 Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></textarea>
-                        <div id="style-status" class="text-xs text-stone-400 mt-1 text-center"></div>
+                        <div id="style-status" role="status" aria-live="polite" class="text-xs text-stone-400 mt-1 text-center"></div>
                     </div>
                 </div>
 
@@ -1186,7 +1293,7 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
 - The kingdom has medieval technology only
 - Dead characters stay dead unless resurrected by the Phoenix Stone
 - Time travel does not exist in this world" aria-label="World rules text"></textarea>
-                        <div id="rules-status" class="text-xs text-stone-400 mt-1 text-center"></div>
+                        <div id="rules-status" role="status" aria-live="polite" class="text-xs text-stone-400 mt-1 text-center"></div>
                     </div>
                 </div>
 
@@ -1460,7 +1567,7 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
                         session.lastPhase = phase;
                         observedGeneration = { ...observedGeneration, state: phase };
                         showGenerationRecovery(phases[phase], true);
-                        if (statusIndicator.textContent !== phases[phase]) announceStatus(phases[phase]);
+                        statusIndicator.textContent = phases[phase];
                     }
                 }, session.request.controller.signal);
             } catch (error) {
@@ -1536,7 +1643,10 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
                     finalizing: 'Saving the story and updating its memory…'
                 };
                 const label = labels[observedGeneration.state] || 'Checking generation status…';
-                if (statusIndicator.textContent !== label) announceStatus(label);
+                statusIndicator.textContent = label;
+                if (!message) announceStatus(label);
+            } else if (message) {
+                statusIndicator.textContent = 'Ready';
             } else if (statusIndicator.textContent !== 'Ready') {
                 announceStatus('Ready');
             }
@@ -1574,8 +1684,9 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
                     updateSendButtonState();
                 }
             }
-            if (refresh && isCurrentStoryRead(request)) await loadStory();
-            else if (isCurrentStoryRead(request) && observedGeneration?.active && observedGeneration.stream_available) {
+            if (refresh && isCurrentStoryRead(request) && historyEnd >= historyTotal) await loadStory();
+            else if (refresh && isCurrentStoryRead(request)) historyGenerationRunId = status.run_id || '';
+            else if (isCurrentStoryRead(request) && observedGeneration?.active && observedGeneration.stream_available && historyEnd >= historyTotal) {
                 if (!liveGeneration) await loadStory();
                 else connectLiveGeneration(observedGeneration);
             }
@@ -1596,8 +1707,10 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
                 if (!isCurrentStoryRead(request)) return;
                 showGenerationRecovery('Could not confirm that generation stopped. Check the status again before retrying.', true);
             } finally {
-                recoveredStopBusy = false;
-                updateSendButtonState();
+                if (isCurrentStoryRead(request)) {
+                    recoveredStopBusy = false;
+                    updateSendButtonState();
+                }
             }
         }
 
@@ -1646,7 +1759,7 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
             if (typeof turnActionBusy !== 'undefined') turnActionBusy = false;
             setGenerating(false);
             input.value = '';
-            input.disabled = false;
+            input.disabled = Boolean(isGuestMode);
             allChatEntries = [];
             renderedStartIndex = 0;
             historyStart = historyEnd = historyTotal = 0;
@@ -1690,6 +1803,7 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
             if (_analysisPollTimer) { clearInterval(_analysisPollTimer); _analysisPollTimer = null; }
             const analyze = document.getElementById('analyze-btn');
             analyze.disabled = false;
+            analyze.classList.add('hidden');
             analyze.textContent = 'Analyze story';
             analyze.setAttribute('aria-label', 'Analyze story');
             analyze.onclick = triggerAnalysis;
@@ -1929,6 +2043,11 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
                 return;
             }
             if (!confirm(`Delete this story and ALL its files? This cannot be undone.`)) return;
+            if (currentStoryId === storyId && fileEditorIsDirty() &&
+                !window.confirm(`You have unsaved changes in ${openFileName}. Discard them and delete this story?`)) {
+                return;
+            }
+            const deletedIdx = [...storyList.querySelectorAll('.sidebar-item')].findIndex(el => el.dataset.id === storyId);
             try {
                 const res = await authFetch(`/story/${encodeURIComponent(storyId)}`, { method: 'DELETE' });
                 if (!res.ok) {
@@ -1937,6 +2056,7 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
                 }
                 announceToScreenReader('Story deleted.');
                 if (currentStoryId === storyId) {
+                    resetStoryView();
                     const listRes = await authFetch('/stories');
                     if (listRes.ok) {
                         const listData = await listRes.json();
@@ -1944,7 +2064,6 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
                         if (remaining.length > 0) {
                             switchStory(remaining[0].id, remaining[0].name);
                         } else {
-                            resetStoryView();
                             currentStoryId = 'default';
                             rememberSelectedStory();
                             storyTitle.textContent = 'Default';
@@ -1952,14 +2071,20 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
                             loadStory();
                         }
                     } else {
-                        resetStoryView();
                         currentStoryId = 'default';
                         storyTitle.textContent = 'Default';
                         document.getElementById('analyze-btn')?.classList.add('hidden');
                         loadStory();
                     }
                 }
-                loadStoryList();
+                await loadStoryList();
+                const newItems = [...storyList.querySelectorAll('.sidebar-item')];
+                if (newItems.length > 0) {
+                    const targetIdx = deletedIdx >= 0 ? Math.min(deletedIdx, newItems.length - 1) : 0;
+                    newItems[targetIdx]?.focus();
+                } else {
+                    document.getElementById('new-story-btn')?.focus();
+                }
             } catch (err) {
                 console.error('Failed to delete story:', err);
                 alert('Error deleting story: ' + err.message);
@@ -2070,7 +2195,7 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
             });
             loadStory();
             refreshOpenPanels();
-            document.getElementById('analyze-btn').classList.toggle('hidden', !storyId || storyId === 'default');
+            document.getElementById('analyze-btn').classList.toggle('hidden', isGuestMode || !storyId || storyId === 'default');
             if (wasGenerating) announceStatus('Switched stories. The previous generation continues separately.');
         }
 
@@ -2100,9 +2225,12 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
             if (tab === 'consistency') loadConsistency();
             if (tab === 'files') loadFileList();
             announceStatus(`Viewing ${tab} tab`);
-            // Move the reading position into the panel itself, not just the live-region status
-            const panel = document.getElementById(`tab-${tab}`);
-            if (panel) panel.focus({ preventScroll: true });
+            // Move the reading position into the panel only when explicitly activated,
+            // never during tablist arrow/Home/End navigation (where focus stays on the tab).
+            if (!moveFocus) {
+                const panel = document.getElementById(`tab-${tab}`);
+                if (panel) panel.focus({ preventScroll: true });
+            }
         }
 
         // Re-load whichever tab is currently visible. Called after an analysis run so
@@ -2345,6 +2473,10 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
                 applyGenerationStatus(data.generation);
                 historyGenerationRunId = data.generation?.run_id || '';
                 allChatEntries = data.messages || [];
+                historyStart = data.start_index ?? 0;
+                historyEnd = data.end_index ?? allChatEntries.length;
+                historyTotal = data.total_entries ?? allChatEntries.length;
+                historyRevision = data.revision || '';
                 // The committed turn can already be in chat while memory work is
                 // running. Render its live replay once, rather than a duplicate.
                 if (data.generation?.active && data.generation.stream_available) {
@@ -2352,7 +2484,7 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
                     // A very long AI reply can exhaust history's page character
                     // budget, excluding its user prompt. Recreate only the view,
                     // using the server's saved last_user_prompt; never alter files.
-                    if (data.last_user_prompt && !allChatEntries.some(entry =>
+                    if (historyEnd >= historyTotal && data.last_user_prompt && !allChatEntries.some(entry =>
                         entry.role === 'user' && entry.turn_index === data.generation.turn_index)) {
                         allChatEntries.push({
                             role: 'user', text: data.last_user_prompt,
@@ -2360,10 +2492,6 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
                         });
                     }
                 }
-                historyStart = data.start_index ?? 0;
-                historyEnd = data.end_index ?? allChatEntries.length;
-                historyTotal = data.total_entries ?? allChatEntries.length;
-                historyRevision = data.revision || '';
                 lastUserPrompt = data.last_user_prompt || '';
                 storyDisplay.innerHTML = '';
                 if (allChatEntries.length) renderBatch(0, allChatEntries.length, false);
@@ -2528,6 +2656,7 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
                 document.getElementById('summary-status').textContent = data.summary ? 'Last loaded just now' : 'No summary yet — it will be created after AI generates content.';
             } catch (err) { if (!isCurrentStoryRead(request)) return;
                 console.error('Failed to load summary:', err);
+                document.getElementById('summary-status').textContent = 'Error loading summary.';
             }
         }
 
@@ -2550,6 +2679,7 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
             } catch (err) { if (!isCurrentStoryRead(request)) return;
                 console.error('Failed to save summary:', err);
                 document.getElementById('summary-status').textContent = 'Error saving.';
+                announceToScreenReader(`Error saving summary: ${err.message || 'Please try again.'}`);
             }
         }
 
@@ -2593,6 +2723,7 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
                 setTimeout(() => { if (!isCurrentStoryRead(request)) return; document.getElementById('style-status').textContent = ''; }, 2000);
             } catch (err) { if (!isCurrentStoryRead(request)) return;
                 document.getElementById('style-status').textContent = 'Error saving.';
+                announceToScreenReader(`Error saving style guide: ${err.message || 'Please try again.'}`);
             }
         }
 
@@ -2894,18 +3025,26 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
 
         async function deleteOpenFile() {
             if (!openFileName) return;
+            if (openFileStoryId && openFileStoryId !== currentStoryId) {
+                fileStatus('The selected story changed. Open the file from that story before deleting.');
+                return;
+            }
             const name = openFileName;
+            const storyId = openFileStoryId || currentStoryId;
+            const session = fileEditorSession;
             const ok = window.confirm(
                 `Delete ${name} permanently? The AI will lose this context on the next turn. This cannot be undone.`
             );
             if (!ok) return;
+            if (currentStoryId !== storyId || openFileName !== name || session !== fileEditorSession) return;
             try {
                 fileStatus('Deleting…');
                 const res = await authFetch(
-                    `/story/${encodeURIComponent(currentStoryId)}/file/${encodeURIComponent(name)}`,
+                    `/story/${encodeURIComponent(storyId)}/file/${encodeURIComponent(name)}`,
                     { method: 'DELETE' }
                 );
                 await requireJsonResponse(res, `Failed to delete ${name}`);
+                if (currentStoryId !== storyId || openFileName !== name || openFileStoryId !== storyId || session !== fileEditorSession) return;
                 openFileName = null;
                 openFileStoryId = null;
                 fileEditorSession++;
@@ -2919,7 +3058,13 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
                 fileStatus('');
                 announceToScreenReader(`${name} deleted.`);
                 loadFileList();
+                const listHeading = document.querySelector?.('#tab-files h2');
+                if (listHeading) {
+                    listHeading.setAttribute('tabindex', '-1');
+                    listHeading.focus({ preventScroll: false });
+                }
             } catch (err) {
+                if (currentStoryId !== storyId || session !== fileEditorSession) return;
                 console.error('Failed to delete file:', err);
                 fileStatus(`Could not delete: ${err.message}`);
                 announceToScreenReader(`Could not delete ${name}: ${err.message}`);
@@ -2944,6 +3089,7 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
                 setTimeout(() => { if (!isCurrentStoryRead(request)) return; document.getElementById('rules-status').textContent = ''; }, 2000);
             } catch (err) { if (!isCurrentStoryRead(request)) return;
                 document.getElementById('rules-status').textContent = 'Error saving.';
+                announceToScreenReader(`Error saving world rules: ${err.message || 'Please try again.'}`);
             }
         }
 
@@ -2990,6 +3136,8 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
             audioFileInput.value = '';
             audioAttachment.style.display = 'none';
             announceToScreenReader('Audio file removed.');
+            const target = (audioBtn && !audioBtn.disabled) ? audioBtn : input;
+            if (target && !target.disabled && typeof target.focus === 'function') target.focus();
         }
 
         // ===== STORY SUBMISSION (SSE streaming) =====
@@ -3070,18 +3218,22 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
                     if (hasKeys && !hasStoryOverride && providerVal !== 'local' && (providerVal === 'auto' || modelVal === 'auto')) {
                         const confirmModal = document.getElementById('confirm-override-modal');
                         if (confirmModal) {
-                            confirmModal.classList.remove('hidden');
-                            
+                            if (typeof openConfirmOverrideModal === 'function') openConfirmOverrideModal(confirmModal);
+                            else confirmModal.classList.remove('hidden');
+
                             const yesBtn = document.getElementById('confirm-override-yes');
                             const noBtn = document.getElementById('confirm-override-no');
-                            
+
                             yesBtn.onclick = () => {
-                                confirmModal.classList.add('hidden');
+                                if (typeof closeConfirmOverrideModal === 'function') closeConfirmOverrideModal(true);
+                                else confirmModal.classList.add('hidden');
                                 if (generationIsCurrent()) submitStory(text, true, regeneration, preparedTurn);
                             };
                             noBtn.onclick = () => {
-                                confirmModal.classList.add('hidden');
-                                toggleSettingsModal();
+                                const opener = typeof closeConfirmOverrideModal === 'function'
+                                    ? closeConfirmOverrideModal(false)
+                                    : (confirmModal.classList.add('hidden'), null);
+                                toggleSettingsModal(opener);
                             };
                             return;
                         }
@@ -3177,9 +3329,10 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
                 if (providerVal === 'local') {
                     // Local provider wins even with audio attached - multimodal local
                     // models (gemma3, qwen2.5-omni) hear the audio natively.
+                    const audioInputEl = document.getElementById('audio-file-input');
                     const audioInfo = attachedAudioFile && !regeneration ? {
                         file: attachedAudioFile,
-                        name: (audioFileInput && audioFileInput.files && audioFileInput.files[0] && audioFileInput.files[0].name) || 'audio',
+                        name: (audioInputEl && audioInputEl.files && audioInputEl.files[0] && audioInputEl.files[0].name) || 'audio',
                         mime: attachedAudioFile.type || 'audio/mpeg'
                     } : null;
                     response = await runLocalGeneration(text, modelVal, audioInfo, regeneration);
@@ -3206,14 +3359,60 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
                             currentUserToken = freshToken;
                         } catch (_) {}
                     }
+                    if (!generationIsCurrent()) return;
 
                     response = await new Promise((resolve, reject) => {
                         const xhr = new XMLHttpRequest();
+                        activeReader = { cancel: async () => { try { xhr.abort(); } catch (_) {} } };
                         xhr.open('POST', '/generate-audio');
                         if (freshToken) {
                             xhr.setRequestHeader('Authorization', `Bearer ${freshToken}`);
                         }
-                        xhr.responseType = 'blob';
+                        xhr.responseType = '';
+
+                        let seenLength = 0;
+                        let settled = false;
+                        let streamClosed = false;
+                        let streamAborted = false;
+                        let uploadCompleted = false;
+                        let streamController = null;
+                        const encoder = new TextEncoder();
+
+                        const stream = new ReadableStream({
+                            start(c) { streamController = c; },
+                            cancel() {
+                                streamAborted = true;
+                                if (xhr.readyState !== 4) {
+                                    try { xhr.abort(); } catch (_) {}
+                                }
+                            }
+                        });
+
+                        const ensureResolved = () => {
+                            if (settled || xhr.readyState < 2 || xhr.status < 200 || xhr.status > 599) return;
+                            settled = true;
+                            if (generationIsCurrent()) progressBar.style.display = 'none';
+                            const headers = new Headers();
+                            const contentType = xhr.getResponseHeader('Content-Type');
+                            const runHeader = xhr.getResponseHeader('X-Story-Run-Id');
+                            if (contentType) headers.set('Content-Type', contentType);
+                            if (runHeader) headers.set('X-Story-Run-Id', runHeader);
+                            resolve(new Response(stream, {
+                                status: xhr.status,
+                                statusText: xhr.statusText,
+                                headers
+                            }));
+                        };
+
+                        const pushDelta = () => {
+                            if (!streamController || streamClosed) return;
+                            const textChunk = xhr.responseText || '';
+                            if (textChunk.length > seenLength) {
+                                const delta = textChunk.slice(seenLength);
+                                seenLength = textChunk.length;
+                                streamController.enqueue(encoder.encode(delta));
+                            }
+                        };
 
                         xhr.upload.onprogress = (e) => {
                             if (!generationIsCurrent()) { xhr.abort(); return; }
@@ -3227,34 +3426,59 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
 
                         xhr.upload.onload = () => {
                             if (!generationIsCurrent()) { xhr.abort(); return; }
+                            uploadCompleted = true;
                             progressFill.style.width = '100%';
+                            progressBar.setAttribute('aria-valuenow', '100');
                             progressLabel.textContent = 'Processing audio... AI is listening';
                             announceStatus('Audio uploaded. AI is listening...');
                         };
 
+                        xhr.onreadystatechange = () => {
+                            ensureResolved();
+                        };
+
+                        xhr.onprogress = () => {
+                            ensureResolved();
+                            pushDelta();
+                        };
+
                         xhr.onload = () => {
                             if (generationIsCurrent()) progressBar.style.display = 'none';
-                            const stream = new Response(xhr.response).body;
-                            const headers = new Headers();
-                            const contentType = xhr.getResponseHeader('Content-Type');
-                            const runHeader = xhr.getResponseHeader('X-Story-Run-Id');
-                            if (contentType) headers.set('Content-Type', contentType);
-                            if (runHeader) headers.set('X-Story-Run-Id', runHeader);
-                            resolve(new Response(stream, {
-                                status: xhr.status,
-                                statusText: xhr.statusText,
-                                headers
-                            }));
+                            ensureResolved();
+                            if (!settled) {
+                                settled = true;
+                                reject(new Error('Upload failed'));
+                                return;
+                            }
+                            pushDelta();
+                            if (!streamClosed) {
+                                streamClosed = true;
+                                try { streamController.close(); } catch (_) {}
+                            }
                         };
 
                         xhr.onerror = () => {
                             if (generationIsCurrent()) progressBar.style.display = 'none';
-                            reject(new Error('Upload failed'));
+                            const err = new Error(settled ? 'Network error during audio stream' : (uploadCompleted ? 'Network connection lost while processing audio' : 'Upload failed'));
+                            if (!settled) {
+                                settled = true;
+                                reject(err);
+                            } else if (!streamClosed) {
+                                streamClosed = true;
+                                try { streamController.error(err); } catch (_) {}
+                            }
                         };
 
                         xhr.onabort = () => {
-                            progressBar.style.display = 'none';
-                            reject(new Error('Upload aborted'));
+                            if (generationIsCurrent()) progressBar.style.display = 'none';
+                            const err = new Error('Upload aborted');
+                            if (!settled) {
+                                settled = true;
+                                reject(err);
+                            } else if (!streamClosed && !streamAborted) {
+                                streamClosed = true;
+                                try { streamController.error(err); } catch (_) {}
+                            }
                         };
 
                         xhr.send(formData);
@@ -3284,8 +3508,10 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
                 }
                 if (clearAttachmentAfterResponse) {
                     attachedAudioFile = null;
-                    if (audioFileInput) audioFileInput.value = '';
-                    if (audioAttachment) audioAttachment.style.display = 'none';
+                    const audioInputEl = document.getElementById('audio-file-input');
+                    if (audioInputEl) audioInputEl.value = '';
+                    const audioAttachEl = document.getElementById('audio-attachment');
+                    if (audioAttachEl) audioAttachEl.style.display = 'none';
                 }
 
                 if (!generationIsCurrent()) { await response.body?.cancel(); return; }
@@ -3380,10 +3606,7 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
                     } else if (payload.type === 'done') {
                         completed = true;
                         clearTimeout(paintTimer); paintTimer = null;
-                        if (liveDraft.buffer) {
-                            liveDraft.append(liveDraft.buffer);
-                            liveDraft.buffer = '';
-                        }
+                        liveDraft.apply(payload);
 
                         statusDiv.remove();
                         body.textContent = liveDraft.text.replace(/\*/g, '').split(/\n{2,}/).map(p => p.replace(/\n/g, ' ').trim()).filter(p => p).join('\n');
@@ -3454,9 +3677,7 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
             } catch (err) {
                 if (!generationIsCurrent()) return;
                 const msg = err.message || '';
-                const isDisconnect = msg.includes('Errno 22') || msg.includes('Errno 9') || msg.includes('network') ||
-                    msg.includes('Failed to fetch') || msg.includes('aborted') ||
-                    msg.includes('BodyStreamBuffer');
+                const isDisconnect = /network|networkerror|load failed|failed to fetch|aborted|bodystreambuffer|errno 22|errno 9/i.test(msg);
                 if (!isDisconnect) serverSettledError = true;
 
                 if (statusDiv) statusDiv.remove();
@@ -3602,7 +3823,10 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
             } catch (err) {
                 if (!isCurrentStoryRead(request)) return;
                 console.error('Retry failed:', err);
-                announceStatus('Ready');
+                const msg = err?.message || 'Retry failed. Please try again.';
+                announceStatus(msg);
+                announceToScreenReader(msg);
+                if (typeof showGenerationRecovery === 'function') showGenerationRecovery(msg, false);
             }
         }
 
@@ -3735,6 +3959,11 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
                 invalidateFileAfterUndo(request.storyId);
                 await loadStory();
                 if (!isCurrentStoryRead(request)) return;
+                if (typeof attachedAudioFile !== 'undefined') attachedAudioFile = null;
+                const audioInputEl = document.getElementById('audio-file-input');
+                if (audioInputEl) audioInputEl.value = '';
+                const audioAttachEl = document.getElementById('audio-attachment');
+                if (audioAttachEl) audioAttachEl.style.display = 'none';
                 await submitStory(promptToRegenerate, false, null, true);
             } catch (err) {
                 if (!isCurrentStoryRead(request)) return;
@@ -3742,7 +3971,7 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
                 alert('Regenerate failed: ' + err.message);
                 announceStatus('Ready');
             } finally {
-                if (typeof turnActionBusy !== 'undefined') turnActionBusy = false;
+                if (isCurrentStoryRead(request) && typeof turnActionBusy !== 'undefined') turnActionBusy = false;
             }
         }
 
@@ -3780,7 +4009,7 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
                 announceToScreenReader(`Could not discard: ${err.message}`);
                 announceStatus('Discard failed');
             } finally {
-                turnActionBusy = false;
+                if (isCurrentStoryRead(request)) turnActionBusy = false;
             }
         }
 
@@ -3821,7 +4050,7 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
                 announceToScreenReader(`Could not delete turn ${humanTurn}: ${err.message}`);
                 announceStatus('Delete failed');
             } finally {
-                turnActionBusy = false;
+                if (isCurrentStoryRead(request)) turnActionBusy = false;
             }
         }
 
@@ -3909,6 +4138,11 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
                 invalidateFileAfterUndo(request.storyId);
                 await loadStory();
                 if (!isCurrentStoryRead(request)) return;
+                if (typeof attachedAudioFile !== 'undefined') attachedAudioFile = null;
+                const audioInputEl = document.getElementById('audio-file-input');
+                if (audioInputEl) audioInputEl.value = '';
+                const audioAttachEl = document.getElementById('audio-attachment');
+                if (audioAttachEl) audioAttachEl.style.display = 'none';
                 await submitStory(newPrompt, false, null, true);
             } catch (err) {
                 if (!isCurrentStoryRead(request)) return;
@@ -3916,8 +4150,10 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
                 alert('Edit & regenerate failed: ' + err.message);
                 announceStatus('Ready');
             } finally {
-                turnActionBusy = false;
-                if (btn.isConnected) btn.disabled = false;
+                if (isCurrentStoryRead(request)) {
+                    turnActionBusy = false;
+                    if (btn.isConnected) btn.disabled = false;
+                }
             }
         }
 
@@ -3935,6 +4171,7 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
                 <button class="action-btn" onclick="copyResponse(this)" title="Copy AI response">Copy</button>
             `;
             container.replaceWith(actionBar);
+            actionBar.querySelector('[onclick*="editLastPrompt"]')?.focus();
         }
 
         function toggleThinking(panelId, btn) {
@@ -3980,8 +4217,8 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
                     console.error('[Auth Redirect Result Error]:', err);
                     const errBox = document.getElementById('login-error-msg');
                     if (errBox) {
-                        errBox.textContent = 'Redirect Sign-In error: ' + (err.message || err.code);
                         errBox.classList.remove('hidden');
+                        errBox.textContent = 'Redirect Sign-In error: ' + (err.message || err.code);
                     }
                 });
                 firebase.auth().onAuthStateChanged(async (user) => {
@@ -4014,30 +4251,7 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
                         loadStory();
                         fetchUserSettings();
                     } else {
-                        currentUser = null;
-                        currentUserToken = null;
-                        currentUserSettings = null;
-                        providersData = {};
-                        currentStoryId = '';
-                        lastUserPrompt = '';
-                        isGuestMode = false;
-                        hideGuestBanner();
-                        if (logsPollingInterval) {
-                            clearInterval(logsPollingInterval);
-                            logsPollingInterval = null;
-                        }
-                        document.getElementById('settings-modal')?.classList.add('hidden');
-                        document.getElementById('logs-sidebar')?.classList.add('hidden');
-                        document.getElementById('confirm-override-modal')?.classList.add('hidden');
-                        const storyListEl = document.getElementById('story-list');
-                        const storyDisplayEl = document.getElementById('story-display');
-                        if (storyListEl) storyListEl.innerHTML = '';
-                        if (storyDisplayEl) storyDisplayEl.innerHTML = '';
-                        
-                        if (loginScreen) loginScreen.classList.remove('hidden');
-                        if (appContainer) appContainer.classList.add('hidden');
-                        if (loginBtn) loginBtn.classList.remove('hidden');
-                        if (userProfile) userProfile.classList.add('hidden');
+                        clearAuthenticatedSession();
                         console.log('[Auth] No active session — cleared UI & showing mandatory login gate.');
                     }
                 });
@@ -4065,7 +4279,7 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
                 console.warn('[Auth Note] Popup sign-in error:', error);
                 if (error.code === 'auth/unauthorized-domain') {
                     const msg = '⚠️ Firebase Authorization Needed: Please add "story-weaver-m47x.onrender.com" to Firebase Console -> Auth -> Settings -> Authorized Domains. Or click "Continue as Guest" below.';
-                    if (errBox) { errBox.textContent = msg; errBox.classList.remove('hidden'); }
+                    if (errBox) { errBox.classList.remove('hidden'); errBox.textContent = msg; }
                     return;
                 }
                 try {
@@ -4073,7 +4287,7 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
                 } catch (err2) {
                     console.error('[Auth Error] Sign-In redirect failed:', err2);
                     const msg = `Sign-In Error: ${err2.message || 'Popup blocked or network error'}`;
-                    if (errBox) { errBox.textContent = msg; errBox.classList.remove('hidden'); }
+                    if (errBox) { errBox.classList.remove('hidden'); errBox.textContent = msg; }
                 }
             }
         }
@@ -4098,29 +4312,82 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
             fetchUserSettings();
         }
 
+        function clearAuthenticatedSession() {
+            resetStoryView();
+            currentUser = null;
+            currentUserToken = null;
+            currentUserSettings = null;
+            providersData = {};
+            currentStoryId = '';
+            lastUserPrompt = '';
+            isGuestMode = false;
+            settingsRequestVersion++;
+            localModelRequestVersion++;
+            for (const abortFn of activeLocalAborts.values()) {
+                try { abortFn(); } catch (_) {}
+            }
+            activeLocalAborts.clear();
+            invalidateProviderModels();
+            for (const id of ['input-story-model', 'input-background-model', 'input-rules-model', 'input-audio-model']) {
+                const sel = document.getElementById(id);
+                if (!sel) continue;
+                delete sel.dataset.val;
+                sel.innerHTML = '<option value="">Default (Auto / System Recommended)</option>';
+                sel.value = '';
+                sel.disabled = false;
+            }
+            for (const id of ['input-local-story-model', 'input-local-background-model', 'input-local-rules-model', 'input-local-audio-model']) {
+                const sel = document.getElementById(id);
+                if (!sel) continue;
+                delete sel.dataset.val;
+                sel.innerHTML = '<option value="">Default (Auto)</option>';
+                sel.value = '';
+            }
+            for (const p of ['gemini', 'openai', 'openrouter', 'groq', 'nvidia']) {
+                clearKeyListInputs(p);
+            }
+            const localEnabled = document.getElementById('input-local-enabled');
+            if (localEnabled) localEnabled.checked = false;
+            for (const id of ['input-local-base-url', 'input-local-key', 'input-local-name']) {
+                const el = document.getElementById(id);
+                if (el) el.value = '';
+            }
+            for (const id of ['settings-status-msg', 'settings-models-status']) {
+                const el = document.getElementById(id);
+                if (el) el.textContent = '';
+            }
+            storyTitle.textContent = '—';
+            document.getElementById('analyze-btn')?.classList.add('hidden');
+            hideGuestBanner();
+            removeGuestRestrictions();
+            if (logsPollingInterval) {
+                clearInterval(logsPollingInterval);
+                logsPollingInterval = null;
+            }
+            document.getElementById('settings-modal')?.classList.add('hidden');
+            document.getElementById('logs-sidebar')?.classList.add('hidden');
+            document.getElementById('toggle-logs-btn')?.setAttribute('aria-expanded', 'false');
+            document.getElementById('confirm-override-modal')?.classList.add('hidden');
+            document.getElementById('guest-nag-overlay')?.remove();
+            _settingsModalOpener = null;
+            _overrideModalOpener = null;
+            _guestNagOpener = null;
+            _logsDrawerOpener = null;
+            const storyListEl = document.getElementById('story-list');
+            const storyDisplayEl = document.getElementById('story-display');
+            if (storyListEl) storyListEl.innerHTML = '';
+            if (storyDisplayEl) storyDisplayEl.innerHTML = '';
+            const loginScreen = document.getElementById('login-screen');
+            loginScreen?.classList.remove('hidden');
+            document.getElementById('app-container')?.classList.add('hidden');
+            document.getElementById('login-btn')?.classList.remove('hidden');
+            document.getElementById('user-profile')?.classList.add('hidden');
+            loginScreen?.focus({ preventScroll: true });
+        }
+
         async function handleGoogleLogout() {
             if (isGuestMode || (typeof firebase === 'undefined' || !firebase.apps.length || !firebase.auth().currentUser)) {
-                resetStoryView();
-                currentUser = null;
-                currentUserToken = null;
-                currentUserSettings = null;
-                providersData = {};
-                currentStoryId = '';
-                isGuestMode = false;
-                hideGuestBanner();
-                removeGuestRestrictions();
-                if (logsPollingInterval) {
-                    clearInterval(logsPollingInterval);
-                    logsPollingInterval = null;
-                }
-                document.getElementById('settings-modal')?.classList.add('hidden');
-                document.getElementById('logs-sidebar')?.classList.add('hidden');
-                document.getElementById('story-list') && (document.getElementById('story-list').innerHTML = '');
-                document.getElementById('story-display') && (document.getElementById('story-display').innerHTML = '');
-                document.getElementById('login-screen')?.classList.remove('hidden');
-                document.getElementById('app-container')?.classList.add('hidden');
-                document.getElementById('login-btn')?.classList.remove('hidden');
-                document.getElementById('user-profile')?.classList.add('hidden');
+                clearAuthenticatedSession();
                 return;
             }
             await firebase.auth().signOut();
@@ -4427,12 +4694,15 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
         }
 
         async function populateLocalPipelineModelDropdowns() {
+            const reqVersion = ++localModelRequestVersion;
             const cfg = getLocalServerConfig();
             if (!cfg.enabled || !cfg.baseUrl) return;
             try {
                 const models = await fetchLocalModels(cfg);
+                if (reqVersion !== localModelRequestVersion) return;
                 fillLocalPipelineDropdowns(models);
             } catch (e) {
+                if (reqVersion !== localModelRequestVersion) return;
                 console.warn('Failed to populate local pipeline model dropdowns:', e);
             }
         }
@@ -4520,38 +4790,62 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
             const beginData = await beginRes.json();
             turnToken = beginData.turn_token || '';
             const runId = beginData.run_id || '';
-            if (!turnToken) throw new Error('Server did not return a local generation turn token.');
-            const savedAudioName = beginData.audio_name || ((audioInfo && audioInfo.name) || '');
-            const systemMsg = beginData.system_msg || '';
-            const userMsg = beginData.user_msg || userText;
+            const cleanupPreStreamTurn = async () => {
+                if (runId) {
+                    try {
+                        const stopRes = await authFetch(`/story/${encodeURIComponent(turnStoryId)}/stop`, {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ run_id: runId })
+                        });
+                        if (stopRes.ok) {
+                            turnToken = '';
+                            return;
+                        }
+                    } catch (e) {}
+                }
+                if (turnToken) {
+                    try {
+                        await authFetch(`/story/${encodeURIComponent(turnStoryId)}/local-turn-end`, {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ turn_token: turnToken })
+                        });
+                    } catch (e) {}
+                    turnToken = '';
+                }
+            };
 
-            // Per-task model overrides (mirror the cloud Pipeline Model Overrides).
-            // Each task falls back: task override → provider dropdown → first local model.
-            const mk = (currentUserSettings && currentUserSettings.masked_keys) || {};
-            const localStoryModel = (mk.local_story_model || '').trim();
-            const localBackgroundModel = (mk.local_background_model || '').trim();
-            const localRulesModel = (mk.local_rules_model || '').trim();
-            const localAudioModel = (mk.local_audio_model || '').trim();
+            let savedAudioName, systemMsg, userMsg, storyModel, rulesModel, backgroundModel;
+            try {
+                if (!turnToken) throw new Error('Server did not return a local generation turn token.');
+                savedAudioName = beginData.audio_name || ((audioInfo && audioInfo.name) || '');
+                systemMsg = beginData.system_msg || '';
+                userMsg = beginData.user_msg || userText;
 
-            let baseModel = (modelVal && modelVal !== 'auto') ? modelVal : '';
-            if (!baseModel) {
-                const models = await fetchLocalModels(cfg).catch(() => []);
-                baseModel = models[0] || '';
+                // Per-task model overrides (mirror the cloud Pipeline Model Overrides).
+                // Each task falls back: task override → provider dropdown → first local model.
+                const mk = (currentUserSettings && currentUserSettings.masked_keys) || {};
+                const localStoryModel = (mk.local_story_model || '').trim();
+                const localBackgroundModel = (mk.local_background_model || '').trim();
+                const localRulesModel = (mk.local_rules_model || '').trim();
+                const localAudioModel = (mk.local_audio_model || '').trim();
+
+                let baseModel = (modelVal && modelVal !== 'auto') ? modelVal : '';
+                if (!baseModel) {
+                    const models = await fetchLocalModels(cfg).catch(() => []);
+                    baseModel = models[0] || '';
+                }
+                if (!baseModel) {
+                    throw new Error('No model selected and the local server reported none. Start a model in Ollama / LM Studio first.');
+                }
+                storyModel = (audioInfo && audioInfo.file) ? (localAudioModel || localStoryModel || baseModel) : (localStoryModel || baseModel);
+                rulesModel = localRulesModel || baseModel;
+                backgroundModel = localBackgroundModel || baseModel;
+            } catch (setupErr) {
+                await cleanupPreStreamTurn();
+                throw setupErr;
             }
-            if (!baseModel) {
-                try {
-                    await authFetch(`/story/${encodeURIComponent(turnStoryId)}/local-turn-end`, {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ turn_token: turnToken })
-                    });
-                } catch (e) {}
-                turnToken = '';
-                throw new Error('No model selected and the local server reported none. Start a model in Ollama / LM Studio first.');
-            }
-            const storyModel = (audioInfo && audioInfo.file) ? (localAudioModel || localStoryModel || baseModel) : (localStoryModel || baseModel);
-            const rulesModel = localRulesModel || baseModel;
-            const backgroundModel = localBackgroundModel || baseModel;
 
             const abortKey = runId ? `${turnStoryId}:${runId}` : '';
             const localAbort = new AbortController();
@@ -4704,8 +4998,13 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
                     // Rules check on the local model (same prompt the server-side
                     // RulesEditor uses). Failure keeps the unedited text - the rules
                     // check is a refinement, never a gate.
-                    modelThoughts += (fullText.match(/<(thought|think|thoughts|thaughts)\b[^>]*>[\s\S]*?<\/\1\s*>/gi) || []).join('\n');
-                    let saveText = fullText;
+                    const stripThoughtBlocks = (s) => String(s || '')
+                        .replace(/<(thought|think|thoughts|thaughts)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, '')
+                        .replace(/<(thought|think|thoughts|thaughts)\b[^>]*>[\s\S]*$/gi, '')
+                        .trim();
+                    const inlineThoughts = (fullText.match(/<(thought|think|thoughts|thaughts)\b[^>]*>[\s\S]*?<\/\1\s*>/gi) || []).join('\n');
+                    if (inlineThoughts) modelThoughts = modelThoughts ? modelThoughts + '\n' + inlineThoughts : inlineThoughts;
+                    let saveText = stripThoughtBlocks(fullText);
                     if (!skipRulesCheck && beginData.rules_system_prompt && beginData.rules_prefix && saveText.trim()) {
                         send({ type: 'finalizing', message: 'Checking rules & style...' });
                         try {
@@ -4724,8 +5023,9 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
                             });
                             if (rulesRes.ok) {
                                 const rd = await rulesRes.json();
-                                const edited = rd.choices && rd.choices[0] && rd.choices[0].message && rd.choices[0].message.content;
-                                if (edited && edited.trim()) saveText = edited;
+                                const rawEdited = rd.choices && rd.choices[0] && rd.choices[0].message && rd.choices[0].message.content;
+                                const cleanedEdited = stripThoughtBlocks(rawEdited);
+                                if (cleanedEdited) saveText = cleanedEdited;
                             }
                         } catch (e) {
                             if (stoppedByUser || (e && e.name === 'AbortError')) throw e;
@@ -4739,6 +5039,10 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
                         return;
                     }
 
+                    if (saveText.trim()) {
+                        send({ type: 'replace', text: saveText, model_thoughts: modelThoughts });
+                    }
+
                     const finishRes = await authFetch(`/story/${encodeURIComponent(turnStoryId)}/local-finish`, {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
@@ -4750,14 +5054,16 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
                         serverTurnEnded = true;
                         return;
                     }
-                    if (!finishData.ok) throw new Error(finishData.error || 'The server could not commit the local generation.');
+                    if (!finishData.ok || !finishData.saved) {
+                        serverTurnEnded = true;
+                        send({ type: 'error', message: finishData.error || 'Local model generated no usable text.' });
+                        return;
+                    }
                     if (finishData && finishData.truncated) {
                         send({ type: 'warning', message: 'The response may have been cut off by the model length limit.' });
                     }
                     // Background memory update on the local model too (every BATCH_SIZE-th turn).
-                    if (finishData && finishData.saved) {
-                        await runLocalAnalysis(cfg, backgroundModel, baseUrl, headers, turnStoryId, turnToken, saveText, send, localAbort.signal);
-                    }
+                    await runLocalAnalysis(cfg, backgroundModel, baseUrl, headers, turnStoryId, turnToken, saveText, send, localAbort.signal);
                     send({ type: 'done' });
                 } catch (err) {
                     if (stoppedByUser || (err && err.name === 'AbortError')) {
@@ -4767,11 +5073,12 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
                         // Report the failure server-side so the pending-retry marker is set
                         // and the logged prompt is dropped.
                         try {
-                            await authFetch(`/story/${encodeURIComponent(turnStoryId)}/local-finish`, {
+                            const errFinishRes = await authFetch(`/story/${encodeURIComponent(turnStoryId)}/local-finish`, {
                                 method: 'POST',
                                 headers: { 'Content-Type': 'application/json' },
                                 body: JSON.stringify({ text: '', user_input: userText, model: storyModel, error: String(err && err.message ? err.message : err).slice(0, 300), audio_name: savedAudioName, turn_token: turnToken, regeneration })
                             });
+                            if (errFinishRes.ok) serverTurnEnded = true;
                         } catch (e) {}
                         send({ type: 'error', message: (err && err.message) || 'Local generation failed' });
                     }
@@ -4814,13 +5121,25 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
             if (appContainer) appContainer.style.paddingTop = '';
         }
 
+        function closeGuestNagDialog(restoreFocus = true) {
+            const overlay = document.getElementById('guest-nag-overlay');
+            if (overlay) overlay.remove();
+            const opener = _guestNagOpener;
+            _guestNagOpener = null;
+            if (restoreFocus) {
+                _restoreFocusTarget(opener, document.getElementById('open-settings-btn') || document.getElementById('new-story-btn'));
+            }
+        }
+
         function showGuestNagDialog() {
             if (document.getElementById('guest-nag-overlay')) return;
+            _guestNagOpener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
             const overlay = document.createElement('div');
             overlay.id = 'guest-nag-overlay';
             overlay.setAttribute('role', 'dialog');
             overlay.setAttribute('aria-modal', 'true');
             overlay.setAttribute('aria-labelledby', 'guest-nag-title');
+            overlay.setAttribute('tabindex', '-1');
             overlay.style.cssText = 'position:fixed;top:0;left:0;right:0;bottom:0;background:rgba(0,0,0,0.6);z-index:10000;display:flex;align-items:center;justify-content:center;backdrop-filter:blur(4px);';
             overlay.innerHTML = `
                 <div style="background:#1c1917;border:1px solid #44403c;border-radius:16px;padding:32px;max-width:420px;width:90%;text-align:center;box-shadow:0 20px 60px rgba(0,0,0,0.5);">
@@ -4838,15 +5157,33 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
                         <li>✅ Private, account-scoped story saving</li>
                     </ul>
                     <div style="display:flex;gap:10px;justify-content:center;">
-                        <button onclick="handleGoogleLogin();document.getElementById('guest-nag-overlay')?.remove();" style="background:linear-gradient(135deg,#f59e0b,#d97706);color:#1c1917;border:none;padding:10px 24px;border-radius:10px;font-weight:700;cursor:pointer;font-size:14px;">Sign In with Google</button>
-                        <button onclick="document.getElementById('guest-nag-overlay')?.remove();" style="background:#292524;color:#a8a29e;border:1px solid #44403c;padding:10px 20px;border-radius:10px;font-weight:600;cursor:pointer;font-size:13px;">Continue as Guest</button>
+                        <button type="button" data-guest-signin style="background:linear-gradient(135deg,#f59e0b,#d97706);color:#1c1917;border:none;padding:10px 24px;border-radius:10px;font-weight:700;cursor:pointer;font-size:14px;">Sign In with Google</button>
+                        <button type="button" data-guest-continue style="background:#292524;color:#a8a29e;border:1px solid #44403c;padding:10px 20px;border-radius:10px;font-weight:600;cursor:pointer;font-size:13px;">Continue as Guest</button>
                     </div>
                 </div>
             `;
+            overlay.addEventListener('click', (e) => {
+                if (e.target === overlay) closeGuestNagDialog(true);
+            });
+            overlay.querySelector('[data-guest-signin]')?.addEventListener('click', () => {
+                closeGuestNagDialog(false);
+                handleGoogleLogin();
+            });
+            overlay.querySelector('[data-guest-continue]')?.addEventListener('click', () => {
+                closeGuestNagDialog(true);
+            });
             document.body.appendChild(overlay);
+            const focusables = _getModalFocusableElements(overlay);
+            (focusables[0] || overlay).focus();
         }
 
         function applyGuestRestrictions() {
+            const userInput = document.getElementById('user-input');
+            if (userInput) {
+                userInput.disabled = true;
+                userInput.title = 'Sign in with Google to write stories.';
+            }
+            document.getElementById('analyze-btn')?.classList.add('hidden');
             // Disable audio button
             const audioBtn = document.getElementById('audio-btn');
             if (audioBtn) {
@@ -4885,9 +5222,15 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
                     }
                 });
             });
+            if (typeof updateSendButtonState === 'function') updateSendButtonState();
         }
 
         function removeGuestRestrictions() {
+            const userInput = document.getElementById('user-input');
+            if (userInput) {
+                userInput.disabled = Boolean(isGuestMode || observedGeneration?.active);
+                userInput.title = '';
+            }
             const audioBtn = document.getElementById('audio-btn');
             if (audioBtn) { audioBtn.disabled = false; audioBtn.style.opacity = ''; audioBtn.style.cursor = ''; audioBtn.title = 'Attach audio'; audioBtn.onclick = null; }
             ['summary', 'style', 'rules'].forEach(name => {
@@ -4905,6 +5248,7 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
             if (settingsBtn) { settingsBtn.title = 'Open settings'; settingsBtn.onclick = toggleSettingsModal; }
             const logsBtn = document.getElementById('toggle-logs-btn');
             if (logsBtn) { logsBtn.title = 'Toggle server logs'; logsBtn.onclick = toggleLogsSidebar; }
+            if (typeof updateSendButtonState === 'function') updateSendButtonState();
         }
 
         // ===== INIT =====
@@ -4940,18 +5284,18 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
 </script>
 
     <!-- Server Logs Sidebar Drawer -->
-    <div id="logs-sidebar" class="hidden fixed inset-y-0 right-0 w-96 bg-stone-900 text-stone-200 border-l border-stone-700 shadow-2xl flex flex-col z-50 transition-all duration-300">
+    <div id="logs-sidebar" role="dialog" aria-modal="false" aria-labelledby="logs-sidebar-title" tabindex="-1" class="hidden fixed inset-y-0 right-0 w-96 bg-stone-900 text-stone-200 border-l border-stone-700 shadow-2xl flex flex-col z-50 transition-all duration-300">
         <!-- Drawer Header -->
         <div class="p-3 bg-stone-950 border-b border-stone-800 flex items-center justify-between">
             <div class="flex items-center gap-2">
-                <span class="text-amber-500">📜</span>
-                <h2 class="text-sm font-semibold text-stone-100">Live Server Logs</h2>
+                <span class="text-amber-500" aria-hidden="true">📜</span>
+                <h2 id="logs-sidebar-title" class="text-sm font-semibold text-stone-100">Live Server Logs</h2>
                 <span id="log-count-badge" class="text-[10px] bg-stone-800 text-stone-400 px-1.5 py-0.5 rounded">0 lines</span>
             </div>
             <div class="flex items-center gap-2">
-                <button onclick="clearLogsUI()" title="Clear view" class="text-xs text-stone-400 hover:text-stone-200 px-2 py-0.5 rounded border border-stone-700 hover:bg-stone-800">Clear</button>
-                <button onclick="toggleLogsSidebar()" title="Close Logs" class="text-stone-400 hover:text-white p-1">
-                    <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12"/></svg>
+                <button type="button" onclick="clearLogsUI()" title="Clear view" class="text-xs text-stone-400 hover:text-stone-200 px-2 py-0.5 rounded border border-stone-700 hover:bg-stone-800">Clear</button>
+                <button id="close-logs-btn" type="button" onclick="toggleLogsSidebar()" title="Close Logs" aria-label="Close Logs" class="text-stone-400 hover:text-white p-1">
+                    <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12"/></svg>
                 </button>
             </div>
         </div>
@@ -4999,32 +5343,32 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
             <p class="text-[10px] text-stone-500 leading-relaxed">You can save <strong>multiple keys per provider</strong> — press “+ Add key”, paste another key, remove any with its ✕ button. If one key hits a quota or dies, Story Weaver automatically fails over to the next.</p>
             <div>
                 <div class="flex justify-between items-center mb-1">
-                    <label class="block font-medium text-stone-300">Google GenAI API Keys (Gemini SDK)</label>
+                    <span id="label-keylist-gemini" class="block font-medium text-stone-300">Google GenAI API Keys (Gemini SDK)</span>
                     <span id="status-gemini-key" class="text-[10px] font-medium text-stone-500">Checking...</span>
                 </div>
-                <div id="keylist-gemini" class="space-y-2" data-provider="gemini"></div>
+                <div id="keylist-gemini" class="space-y-2" data-provider="gemini" role="group" aria-labelledby="label-keylist-gemini"></div>
                 <button type="button" class="add-key-btn mt-1.5 text-[10px] font-semibold px-2 py-1 rounded-md border border-stone-700 hover:border-amber-500 text-stone-300 hover:text-amber-400 transition-colors" data-provider="gemini" aria-label="Add another Google GenAI API key">＋ Add key</button>
             </div>
 
             <div>
                 <div class="flex justify-between items-center mb-1">
-                    <label class="block font-medium text-stone-300">OpenAI / Anthropic / Custom API Key</label>
+                    <span id="label-keylist-openai" class="block font-medium text-stone-300">OpenAI / Anthropic / Custom API Key</span>
                     <span id="status-openai-key" class="text-[10px] font-medium text-stone-500">Checking...</span>
                 </div>
-                <div id="keylist-openai" class="space-y-2" data-provider="openai"></div>
+                <div id="keylist-openai" class="space-y-2" data-provider="openai" role="group" aria-labelledby="label-keylist-openai"></div>
                 <button type="button" class="add-key-btn mt-1.5 text-[10px] font-semibold px-2 py-1 rounded-md border border-stone-700 hover:border-amber-500 text-stone-300 hover:text-amber-400 transition-colors" data-provider="openai" aria-label="Add another OpenAI, Anthropic, or custom API key">＋ Add key</button>
             </div>
 
             <div>
-                <label id="openai-base-url-label" class="block font-medium text-stone-300 mb-1">OpenAI / Anthropic / Custom API Base URLs (API key required)</label>
-                <div id="openai-base-url-list" class="space-y-2" aria-labelledby="openai-base-url-label"></div>
+                <span id="openai-base-url-label" class="block font-medium text-stone-300 mb-1">OpenAI / Anthropic / Custom API Base URLs (API key required)</span>
+                <div id="openai-base-url-list" class="space-y-2" role="group" aria-labelledby="openai-base-url-label"></div>
                 <button type="button" class="add-base-url-btn mt-1.5 text-[10px] font-semibold px-2 py-1 rounded-md border border-stone-700 hover:border-amber-500 text-stone-300 hover:text-amber-400 transition-colors" aria-label="Add another API-key OpenAI or Anthropic base URL">＋ Add base URL</button>
                 <p id="openai-endpoint-help" class="mt-1 text-xs text-stone-300">These endpoints use the API keys saved above. Add one URL per API key, in matching order, or use one URL shared across all saved keys. Render connects from the server, so browser CORS settings are not required. Base URLs such as /v1 and full endpoints such as /chat/completions, /responses, or /messages are supported.</p>
             </div>
 
             <div class="border-t border-stone-800 pt-3">
-                <label id="openai-keyless-base-url-label" class="block font-medium text-stone-300 mb-1">Keyless Custom API Base URLs</label>
-                <div id="openai-keyless-base-url-list" class="space-y-2" aria-labelledby="openai-keyless-base-url-label"></div>
+                <span id="openai-keyless-base-url-label" class="block font-medium text-stone-300 mb-1">Keyless Custom API Base URLs</span>
+                <div id="openai-keyless-base-url-list" class="space-y-2" role="group" aria-labelledby="openai-keyless-base-url-label"></div>
                 <button type="button" class="add-keyless-base-url-btn mt-1.5 text-[10px] font-semibold px-2 py-1 rounded-md border border-stone-700 hover:border-amber-500 text-stone-300 hover:text-amber-400 transition-colors" aria-label="Add another keyless Custom API base URL">＋ Add keyless URL</button>
                 <p id="keyless-endpoint-help" class="mt-1 text-xs text-stone-300">This is a separate server-side provider, not the browser-direct Local option. Render calls these endpoints without an API key, so browser CORS settings are not needed. Add one URL per keyless service. The API Format setting below applies to both custom API providers.</p>
             </div>
@@ -5063,28 +5407,28 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
 
             <div>
                 <div class="flex justify-between items-center mb-1">
-                    <label class="block font-medium text-stone-300">OpenRouter API Key (Optional)</label>
+                    <span id="label-keylist-openrouter" class="block font-medium text-stone-300">OpenRouter API Key (Optional)</span>
                     <span id="status-openrouter-key" class="text-[10px] font-medium text-stone-500">Checking...</span>
                 </div>
-                <div id="keylist-openrouter" class="space-y-2" data-provider="openrouter"></div>
+                <div id="keylist-openrouter" class="space-y-2" data-provider="openrouter" role="group" aria-labelledby="label-keylist-openrouter"></div>
                 <button type="button" class="add-key-btn mt-1.5 text-[10px] font-semibold px-2 py-1 rounded-md border border-stone-700 hover:border-amber-500 text-stone-300 hover:text-amber-400 transition-colors" data-provider="openrouter" aria-label="Add another OpenRouter API key">＋ Add key</button>
             </div>
 
             <div>
                 <div class="flex justify-between items-center mb-1">
-                    <label class="block font-medium text-stone-300">Groq API Key (Optional)</label>
+                    <span id="label-keylist-groq" class="block font-medium text-stone-300">Groq API Key (Optional)</span>
                     <span id="status-groq-key" class="text-[10px] font-medium text-stone-500">Checking...</span>
                 </div>
-                <div id="keylist-groq" class="space-y-2" data-provider="groq"></div>
+                <div id="keylist-groq" class="space-y-2" data-provider="groq" role="group" aria-labelledby="label-keylist-groq"></div>
                 <button type="button" class="add-key-btn mt-1.5 text-[10px] font-semibold px-2 py-1 rounded-md border border-stone-700 hover:border-amber-500 text-stone-300 hover:text-amber-400 transition-colors" data-provider="groq" aria-label="Add another Groq API key">＋ Add key</button>
             </div>
 
             <div>
                 <div class="flex justify-between items-center mb-1">
-                    <label class="block font-medium text-stone-300">NVIDIA NIM API Key (Optional)</label>
+                    <span id="label-keylist-nvidia" class="block font-medium text-stone-300">NVIDIA NIM API Key (Optional)</span>
                     <span id="status-nvidia-key" class="text-[10px] font-medium text-stone-500">Checking...</span>
                 </div>
-                <div id="keylist-nvidia" class="space-y-2" data-provider="nvidia"></div>
+                <div id="keylist-nvidia" class="space-y-2" data-provider="nvidia" role="group" aria-labelledby="label-keylist-nvidia"></div>
                 <button type="button" class="add-key-btn mt-1.5 text-[10px] font-semibold px-2 py-1 rounded-md border border-stone-700 hover:border-amber-500 text-stone-300 hover:text-amber-400 transition-colors" data-provider="nvidia" aria-label="Add another NVIDIA NIM API key">＋ Add key</button>
             </div>
 
@@ -5183,7 +5527,7 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
                 <span><strong>Clear all saved API keys</strong><br><span class="text-red-300/80">Checked keys are permanently removed when you save. Model and endpoint preferences are kept.</span></span>
             </label>
 
-            <div id="settings-status-msg" class="min-h-[20px]"></div>
+            <div id="settings-status-msg" role="status" aria-live="polite" class="min-h-[20px]"></div>
 
             <div class="flex items-center justify-end gap-3 pt-2">
                 <button type="button" onclick="toggleSettingsModal()" class="px-4 py-2 rounded-lg bg-stone-800 hover:bg-stone-700 text-stone-300 font-medium">Cancel</button>
@@ -5194,7 +5538,7 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
 </div>
 
 <!-- CONFIRM OVERRIDE MODAL -->
-<div id="confirm-override-modal" role="dialog" aria-modal="true" aria-labelledby="confirm-override-title" class="fixed inset-0 bg-black/80 backdrop-blur-sm z-50 flex items-center justify-center p-4 hidden">
+<div id="confirm-override-modal" role="dialog" aria-modal="true" aria-labelledby="confirm-override-title" tabindex="-1" class="fixed inset-0 bg-black/80 backdrop-blur-sm z-50 flex items-center justify-center p-4 hidden">
     <div class="bg-stone-900 border border-stone-700 rounded-2xl max-w-md w-full p-6 shadow-2xl space-y-4 text-stone-200">
         <div class="flex items-center gap-3 text-amber-500 border-b border-stone-800 pb-3">
             <span class="text-2xl" aria-hidden="true">⚠️</span>
@@ -5208,10 +5552,10 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
             Do you want to proceed anyway?
         </p>
         <div class="flex items-center justify-end gap-3 pt-2">
-            <button id="confirm-override-no" class="px-4 py-2 rounded-lg bg-stone-800 hover:bg-stone-700 text-stone-300 font-medium transition cursor-pointer">
+            <button type="button" id="confirm-override-no" class="px-4 py-2 rounded-lg bg-stone-800 hover:bg-stone-700 text-stone-300 font-medium transition cursor-pointer">
                 No. Take me to settings.
             </button>
-            <button id="confirm-override-yes" class="px-4 py-2 rounded-lg bg-amber-600 hover:bg-amber-500 text-stone-950 font-bold transition cursor-pointer">
+            <button type="button" id="confirm-override-yes" class="px-4 py-2 rounded-lg bg-amber-600 hover:bg-amber-500 text-stone-950 font-bold transition cursor-pointer">
                 Yes. Still proceed.
             </button>
         </div>
