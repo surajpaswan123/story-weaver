@@ -37,7 +37,7 @@ def digest(text):
 def safe_name(name):
     return (isinstance(name, str) and name.lower().endswith(('.md', '.json'))
             and not any(c in name for c in '/\\:') and not name.startswith('temp_')
-            and name.rsplit('.', 1)[0].casefold() not in {'.', '..', 'con', 'prn', 'aux', 'nul',
+            and name.split('.', 1)[0].casefold() not in {'.', '..', 'con', 'prn', 'aux', 'nul',
                 *(f'com{i}' for i in range(1, 10)), *(f'lpt{i}' for i in range(1, 10))})
 
 
@@ -96,7 +96,7 @@ class TurnCheckpoints:
             raise
 
     def history(self):
-        value = json.loads(self.read(HISTORY, '{"version":1,"turns":[]}'))
+        value = json.loads(self.read(HISTORY).strip() or '{"version":1,"turns":[]}')
         if (not isinstance(value, dict) or value.get('version') != 1
                 or not isinstance(value.get('turns'), list)
                 or any(not isinstance(t, dict) or t.get('version') != 1
@@ -107,7 +107,7 @@ class TurnCheckpoints:
     def begin(self):
         self.recover()
         story = self.read('story.md')
-        entries = json.loads(self.read('chat_log.json', '[]'))
+        entries = json.loads(self.read('chat_log.json').strip() or '[]')
         if not isinstance(entries, list) or any(not isinstance(e, dict) for e in entries):
             raise CheckpointError('Chat history is invalid; cannot save a turn backup.')
         raw = dumps(self.references()).encode('utf-8')

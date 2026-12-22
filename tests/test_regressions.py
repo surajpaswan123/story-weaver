@@ -1468,3 +1468,643 @@ def test_round2_heartbeat_stream_closes_source_on_stop():
     it.close()
     assert closed == [True]
 
+
+# ===== ROUND 3 BUGFIX REGRESSIONS =====
+
+
+def test_round3_list_stories_does_not_resurrect_deleted_postgres_from_firestore(tmp_path, monkeypatch):
+    import os
+    import psycopg2
+    from fastapi.testclient import TestClient
+    import main
+
+    monkeypatch.setattr(main, "STORIES_DIR", str(tmp_path / "stories"))
+    monkeypatch.setattr(main, "db_conn_str", "postgresql://fake")
+    monkeypatch.setattr(main, "postgres_active", True)
+
+    d_del = main.get_story_dir("s_gone", uid="u_pgfs")
+    main._atomic_write_text(os.path.join(d_del, "story.md"), "Cached deleted story")
+    main._atomic_write_json(os.path.join(d_del, main.SYNC_META_FILE), {"storage": "postgres", "pending_upload": False})
+
+    class _FakeCur:
+        def __enter__(self): return self
+        def __exit__(self, *args): return False
+        def execute(self, *args, **kwargs): pass
+        def fetchall(self): return []
+
+    class _FakeConn:
+        def cursor(self): return _FakeCur()
+        def close(self): pass
+
+    monkeypatch.setattr(psycopg2, "connect", lambda *a, **kw: _FakeConn())
+    monkeypatch.setattr(main, "db_firestore", object())
+    monkeypatch.setattr(main, "list_user_stories_firestore", lambda uid: [{"id": "s_gone", "title": "Zombie Firestore Story", "size": 20, "updated_at": 100.0}])
+    main.app.dependency_overrides[main.get_current_user_id] = lambda: "u_pgfs"
+    try:
+        res = TestClient(main.app).get("/stories")
+        assert res.status_code == 200
+        assert res.json()["stories"] == []
+    finally:
+        main.app.dependency_overrides.clear()
+
+
+def test_round3_restore_story_directory_purges_deleted_postgres_and_firestore_stale(tmp_path, monkeypatch):
+    import os
+    import main
+
+    monkeypatch.setattr(main, "STORIES_DIR", str(tmp_path / "stories"))
+    monkeypatch.setattr(main, "db_conn_str", "postgresql://fake")
+    monkeypatch.setattr(main, "postgres_active", True)
+    monkeypatch.setattr(main, "db_firestore", None)
+
+    d_pg = main.get_story_dir("deleted_pg", uid="u_sync")
+    main._atomic_write_text(os.path.join(d_pg, "story.md"), "Stale story")
+    main._atomic_write_json(os.path.join(d_pg, main.SYNC_META_FILE), {"storage": "postgres", "pending_upload": False})
+    monkeypatch.setattr(main, "_read_postgres_story", lambda *a, **kw: ({}, 0.0, None))
+    main._restore_story_directory("u_sync", "deleted_pg")
+    assert not os.path.exists(os.path.join(d_pg, "story.md"))
+
+    # Firestore-only snapshot also deletes stale local files missing remotely
+    d_fs = main.get_story_dir("fs_story", uid="u_sync")
+    main._atomic_write_text(os.path.join(d_fs, "story.md"), "Old")
+    main._atomic_write_text(os.path.join(d_fs, "factions.md"), "Removed remotely")
+    main._atomic_write_json(os.path.join(d_fs, main.SYNC_META_FILE), {"storage": "firestore", "remote_updated_at": 1.0})
+    main._restore_story_snapshot("u_sync", "fs_story", {"story.md": "New"}, 2.0, "firestore")
+    assert not os.path.exists(os.path.join(d_fs, "factions.md"))
+    assert open(os.path.join(d_fs, "story.md"), encoding="utf-8").read() == "New"
+
+    # Case-mismatch safety on Windows NTFS
+    d_case = main.get_story_dir("case_story", uid="u_sync")
+    main._atomic_write_text(os.path.join(d_case, "Characters.md"), "Old")
+    main._restore_story_snapshot("u_sync", "case_story", {"characters.md": "Updated"}, 5.0, "postgres")
+    if os.name == "nt":
+        assert os.path.exists(os.path.join(d_case, "Characters.md"))
+        assert open(os.path.join(d_case, "Characters.md"), encoding="utf-8").read() == "Updated"
+
+
+def test_round3_save_user_keys_strict_cloud_and_postgres_before_firestore(tmp_path, monkeypatch):
+    import json
+    import pytest
+    import main
+
+    monkeypatch.setattr(main, "STORIES_DIR", str(tmp_path / "stories"))
+    monkeypatch.setattr(main, "db_conn_str", "postgresql://fake")
+    monkeypatch.setattr(main, "postgres_active", True)
+    monkeypatch.setattr(main.time, "sleep", lambda *_: None)
+
+    fs_writes = []
+
+    class _FakeDoc:
+        exists = False
+        def get(self): return self
+        def to_dict(self): return {}
+        def set(self, data, merge=True): fs_writes.append(data)
+
+    class _FakeFS:
+        def collection(self, *_): return self
+        def document(self, *_): return _FakeDoc()
+
+    monkeypatch.setattr(main, "db_firestore", _FakeFS())
+    monkeypatch.setattr(main, "_pg_connect", lambda: (_ for _ in ()).throw(RuntimeError("PG down")))
+
+    # Fail closed on strict cloud read inside save_user_keys so blank secrets cannot wipe PG
+    with pytest.raises(RuntimeError, match="Postgres"):
+        main.save_user_keys("u_strict", {"story_model": "openai::m1"})
+    assert fs_writes == []
+
+    # Succeed on read, fail on PG write -> must NOT write Firestore and must roll back local file
+    key_file = main.get_user_keys_file("u_strict")
+    main._atomic_write_json(key_file, {"gemini_api_key": "AIzaOld1234567890"}, indent=2)
+    monkeypatch.setattr(main, "load_user_keys", lambda uid, strict_cloud=False: {"gemini_api_key": "AIzaOld1234567890", "story_model": ""})
+    with pytest.raises(RuntimeError, match="Could not save user settings to Postgres"):
+        main.save_user_keys("u_strict", {"gemini_api_key": "AIzaNew9999999999"})
+    assert fs_writes == []
+    assert json.loads(open(key_file, encoding="utf-8").read())["gemini_api_key"] == "AIzaOld1234567890"
+
+
+def test_round3_super_admin_requires_email_verified_when_firebase_active(monkeypatch):
+    import main
+
+    class _FakeAuth:
+        def __init__(self, verified):
+            self.verified = verified
+        def verify_id_token(self, _tok):
+            return {"uid": "admin-1", "email": main.SUPER_ADMIN_EMAIL, "email_verified": self.verified}
+
+    monkeypatch.setattr(main, "firebase_initialized", True)
+    monkeypatch.setattr(main, "ALLOW_UNVERIFIED_JWT", False)
+    monkeypatch.setattr(main, "auth", _FakeAuth(False))
+    unverified = main.get_current_user_info(authorization="Bearer tok")
+    assert unverified["is_super_admin"] is False
+    assert unverified["is_guest"] is False
+
+    monkeypatch.setattr(main, "auth", _FakeAuth(True))
+    verified = main.get_current_user_info(authorization="Bearer tok")
+    assert verified["is_super_admin"] is True
+
+
+def test_round3_turn_checkpoints_zero_byte_json_files(tmp_path):
+    import main
+    from turn_checkpoints import TurnCheckpoints
+
+    (tmp_path / "story.md").write_text("", encoding="utf-8")
+    (tmp_path / "chat_log.json").write_bytes(b"")
+    (tmp_path / "_turn_undo.json").write_bytes(b"")
+    cp = TurnCheckpoints(tmp_path, main._atomic_write_text)
+    assert cp.history() == []
+    cp.begin()
+
+
+def test_round3_undo_ends_idle_not_interrupted_and_track_preserves_stopping(tmp_path, monkeypatch):
+    import json
+    import os
+    from fastapi.testclient import TestClient
+    import main
+    from runtime_support import TurnProgress
+    from turn_checkpoints import TurnCheckpoints
+
+    monkeypatch.setattr(main, "STORIES_DIR", str(tmp_path / "stories"))
+    monkeypatch.setattr(main, "db_conn_str", "")
+    monkeypatch.setattr(main, "postgres_active", False)
+    monkeypatch.setattr(main, "db_firestore", None)
+
+    sdir = main.get_story_dir("s_undo_state", uid="u_st")
+    cp = TurnCheckpoints(sdir, main._atomic_write_text)
+    main._atomic_write_text(os.path.join(sdir, "story.md"), "Intro.")
+    main._atomic_write_text(os.path.join(sdir, "chat_log.json"), "[]")
+    cp.begin()
+    entries = [{"role": "user", "text": "Go"}, {"role": "ai", "text": "Went."}]
+    cp.commit("Intro.", "Intro.\nWent.", entries)
+
+    main.app.dependency_overrides[main.require_authenticated_user] = lambda: {"uid": "u_st", "is_super_admin": False}
+    main.app.dependency_overrides[main.get_current_user_id] = lambda: "u_st"
+    try:
+        client = TestClient(main.app)
+        res = client.post("/story/s_undo_state/undo")
+        assert res.status_code == 200
+        status = client.get("/story/s_undo_state/generation-status").json()
+        assert status["active"] is False
+        assert status["state"] != "interrupted"
+    finally:
+        main.app.dependency_overrides.clear()
+
+    tp = TurnProgress()
+    tp.start(("u", "s"), "tok-1")
+    def src():
+        tp.update(("u", "s"), "tok-1", state="stopping")
+        yield 'data: {"type": "chunk", "text": "trailing"}\n\n'
+        assert tp.status(("u", "s"), "tok-1")["state"] == "stopping"
+    list(tp.track(("u", "s"), "tok-1", src()))
+
+
+def test_round3_run_user_task_completion_preserves_last_error(monkeypatch):
+    import pytest
+    import main
+    from types import SimpleNamespace
+
+    class _FailComp:
+        @staticmethod
+        def create(**kwargs):
+            raise RuntimeError("Error code: 503 - upstream overloaded")
+
+    monkeypatch.setattr(main, "load_user_keys", lambda uid: {"openai_api_key": "sk-x", "openai_base_url": "https://example.com/v1"})
+    monkeypatch.setattr(main, "_user_openai_models", lambda keys: ["m1"])
+    monkeypatch.setattr(main, "get_effective_ai_clients", lambda info: {
+        "is_super_admin": False,
+        "openai_client": SimpleNamespace(chat=SimpleNamespace(completions=_FailComp())),
+    })
+    with pytest.raises(RuntimeError, match="503"):
+        main.run_user_task_completion("sys", "usr", user_info={"uid": "u_err", "is_super_admin": False}, label="BA/Test")
+
+
+def test_round3_refine_with_rules_stream_ignores_thought_only_nonstream_fallback(monkeypatch):
+    import main
+
+    monkeypatch.setattr(main, "get_effective_ai_clients", lambda info: {"is_super_admin": False})
+    monkeypatch.setattr(main, "load_user_keys", lambda uid: {})
+    monkeypatch.setattr(main, "run_user_task_completion", lambda **kw: ("<thought>only thinking</thought>", "Mock"))
+    pieces = list(main.refine_with_rules_stream("Original prose stays.", "Rule 1", "", user_info={"uid": "u_re", "is_super_admin": False}))
+    assert "".join(pieces) == "Original prose stays."
+
+
+def test_round3_generate_with_fallback_skips_empty_provider_output(monkeypatch):
+    import main
+    from types import SimpleNamespace
+
+    class _EmptyGroq:
+        class chat:
+            class completions:
+                @staticmethod
+                def create(**kwargs):
+                    return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="   "))])
+
+    class _GoodOR:
+        class chat:
+            class completions:
+                @staticmethod
+                def create(**kwargs):
+                    return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="Good fallback"))])
+
+    monkeypatch.setattr(main, "nvidia_client", None)
+    monkeypatch.setattr(main, "nokey_client", None)
+    monkeypatch.setattr(main, "groq_client", _EmptyGroq())
+    monkeypatch.setattr(main, "GROQ_MODELS", ["g1"])
+    monkeypatch.setattr(main, "openrouter_client", _GoodOR())
+    monkeypatch.setattr(main, "OPENROUTER_FREE_MODELS", ["or1"])
+    text, used = main.generate_with_fallback("prompt")
+    assert text == "Good fallback"
+    assert used == "OpenRouter/or1"
+
+
+def test_round3_update_inventory_raw_decode_preserves_qty_and_verify_non_dict_array(tmp_path, monkeypatch):
+    import os
+    import main
+
+    monkeypatch.setattr(main, "STORIES_DIR", str(tmp_path / "stories"))
+    monkeypatch.setattr(main, "db_conn_str", "")
+    monkeypatch.setattr(main, "postgres_active", False)
+    monkeypatch.setattr(main, "db_firestore", None)
+
+    sdir = main.get_story_dir("s_inv3", uid="default_user")
+    main._atomic_write_text(os.path.join(sdir, "items.md"), "## Items\n- Arrows [qty: 12] [ACTIVE]: Quiver. (Last: Back)\n")
+    raw = 'Sure! [{"item_name":"Arrows","change_type":"QUANTITY","new_qty_label":null,"new_location":"Camp","reason":"used {1}"}] Thanks!'
+    monkeypatch.setattr(main, "_call_with_full_fallback", lambda *a, **kw: (raw, "MockInv"))
+    assert main.update_inventory("s_inv3", "Shot arrows at camp.", user_id="default_user") is True
+    txt = open(os.path.join(sdir, "items.md"), encoding="utf-8").read()
+    assert "[qty: 12]" in txt
+    assert "(Last: Camp)" in txt
+
+    # Invalid JSON returns False so background_analysis records an error instead of 'ok'
+    monkeypatch.setattr(main, "_call_with_full_fallback", lambda *a, **kw: ("not json at all", "MockInv"))
+    assert main.update_inventory("s_inv3", "Bad output.", user_id="default_user") is False
+
+    # verify_reference_files must not misclassify '[1]' inside a markdown rewrite as JSON patches
+    main._atomic_write_text(os.path.join(sdir, "story.md"), "The gate [1] stayed shut.")
+    orig = "## Locations\n- Gate [1]: Heavy iron gate bolted shut from inside the courtyard wall."
+    main._atomic_write_text(os.path.join(sdir, "locations.md"), orig)
+    calls = []
+    def fake_verify(*a, **kw):
+        calls.append(1)
+        return ("## Locations\n- Gate [1]: Heavy iron gate bolted shut from inside the courtyard wall and guarded.", "MockVer")
+    monkeypatch.setattr(main, "clients", [object()])
+    monkeypatch.setattr(main, "_call_with_full_fallback", fake_verify)
+    assert main.verify_reference_files("s_inv3", user_id="default_user") is True
+    # Only 1 call per file (no spurious RETRY_AS_REWRITE from '[1]')
+    loc_calls = len(calls)
+    assert loc_calls == 2  # items.md + locations.md (1 call each, no retry!)
+
+
+def test_round3_compact_character_group_headings_and_prompt_echo():
+    import main
+
+    src = "\n".join([
+        "## Characters",
+        "### Main Cast",
+        "- Alice: Tall with green eyes.",
+        "- Bob: Keeps the cellar locked.",
+        "- Physical description only for genuinely new characters: hair, eyes, skin tone.",
+        "- Eve ( Update ): Wears a scarf.",
+    ])
+    out = main.compact_character_content(src)
+    assert "- Alice: Tall with green eyes" in out
+    assert "- Bob: Keeps the cellar locked" in out
+    assert "Main Cast" not in out
+    assert "Eve ( Update )" not in out
+
+
+def test_round3_case_insensitive_rules_and_style_context_loader(tmp_path):
+    import main
+
+    (tmp_path / "Rules.md").write_text("Never fly.", encoding="utf-8")
+    (tmp_path / "Style.md").write_text("Crisp sentences.", encoding="utf-8")
+    (tmp_path / "Characters.md").write_text("## Characters\n- Lin: Short dark hair.", encoding="utf-8")
+    parts, rules_txt, style_txt = main._read_story_context_parts(str(tmp_path), compact_characters=True)
+    assert rules_txt == "Never fly."
+    assert style_txt == "Crisp sentences."
+    assert any("STYLE GUIDE" in p and "Crisp sentences." in p for p in parts)
+    assert any("CHARACTERS" in p and "Lin: Short dark hair" in p for p in parts)
+    assert not any("Never fly." in p for p in parts)
+
+
+def test_round3_stream_with_fallback_no_zero_keys_error_and_skip_models(monkeypatch):
+    import pytest
+    import main
+    from types import SimpleNamespace
+
+    class _FailComp:
+        @staticmethod
+        def create(**kwargs):
+            raise RuntimeError("Error code: 503 - NVIDIA overloaded")
+
+    monkeypatch.setattr(main, "load_user_keys", lambda uid: {"nvidia_api_key": "nvapi-x"})
+    monkeypatch.setattr(main, "get_effective_ai_clients", lambda info: {
+        "is_super_admin": False,
+        "nvidia_client": SimpleNamespace(chat=SimpleNamespace(completions=_FailComp())),
+    })
+    monkeypatch.setattr(main, "_resolve_provider_models", lambda *a, **kw: ["m-bad"])
+    with pytest.raises(Exception) as exc_info:
+        main.stream_with_fallback("sys", "usr", user_info={"uid": "u_nv", "is_super_admin": False})
+    msg = str(exc_info.value)
+    assert "0 key(s)" not in msg
+    assert "503" in msg
+
+
+def test_round3_ssrf_blocks_ipv4_compat_teredo_6to4_and_bad_port():
+    import pytest
+    import main
+
+    for blocked in (
+        "https://[::127.0.0.1]/v1",
+        "https://[2001::1]/v1",
+        "https://[2002:7f00:0001::]/v1",
+        "https://api.openai.com:99999/v1",
+    ):
+        with pytest.raises(ValueError):
+            main.validate_openai_base_url(blocked)
+
+
+
+
+def test_round4_pg_connect_pool_reuse_stale_discard_and_monkeypatch_bypass(monkeypatch):
+    import time
+    import psycopg2
+    import main
+
+    # 1. Monkeypatching psycopg2.connect must bypass the pool entirely.
+    direct_calls = []
+
+    def fake_direct(dsn, **kwargs):
+        direct_calls.append((dsn, kwargs))
+        return object()
+
+    monkeypatch.setattr(main, "db_conn_str", "postgresql://example/db")
+    monkeypatch.setattr(psycopg2, "connect", fake_direct)
+    monkeypatch.setattr(main, "_pg_pool", None)
+    main._pg_connect()
+    assert len(direct_calls) == 1
+    assert main._pg_pool is None
+
+    # 2. When psycopg2.connect matches _PG_INITIAL_CONNECT, pool is used:
+    #    rollback uncommitted tx, health-check idle >60s, discard broken conn.
+    class _FakeCursor:
+        def execute(self, sql):
+            self.sql = sql
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+
+    class _FakeRawConn:
+        def __init__(self, fail_ping=False):
+            self.closed = 0
+            self.status = 2  # TRANSACTION_STATUS_INTRANS
+            self.rollbacks = 0
+            self.fail_ping = fail_ping
+        def rollback(self):
+            self.rollbacks += 1
+            self.status = 1
+        def cursor(self):
+            if self.fail_ping:
+                raise RuntimeError("socket dead")
+            return _FakeCursor()
+
+    class _FakePool:
+        def __init__(self, conns):
+            self.conns = list(conns)
+            self.returned = []
+        def getconn(self):
+            return self.conns.pop(0)
+        def putconn(self, conn, close=False):
+            self.returned.append((conn, close))
+
+    good = _FakeRawConn()
+    bad = _FakeRawConn(fail_ping=True)
+    replacement = _FakeRawConn()
+    pool = _FakePool([good, bad, replacement])
+    monkeypatch.setattr(main, "_PG_INITIAL_CONNECT", psycopg2.connect)
+    monkeypatch.setattr(main, "_pg_pool", pool)
+    monkeypatch.setattr(main, "_pg_pool_dsn", "postgresql://example/db")
+    monkeypatch.setattr(main, "_pg_conn_last_used", {})
+
+    wrapped = main._pg_connect()
+    wrapped.close()
+    assert good.rollbacks == 1
+    assert pool.returned[-1] == (good, False)
+
+    # Simulate stale idle conn (>60s) failing SELECT 1 -> discarded and replaced
+    main._pg_conn_last_used[id(bad)] = time.monotonic() - 120.0
+    wrapped2 = main._pg_connect()
+    assert pool.returned[-1] == (bad, True)
+    assert wrapped2._conn is replacement
+    wrapped2.close()
+
+
+def test_round4_verify_reference_files_parallel_workers(tmp_path, monkeypatch):
+    from pathlib import Path
+    import threading
+    import main
+
+    monkeypatch.setattr(main, "STORIES_DIR", str(tmp_path))
+    monkeypatch.setattr(main, "clients", [object()])
+    monkeypatch.setattr(main, "_retry_transient", lambda fn, **kw: fn())
+    monkeypatch.setenv("VERIFY_MAX_WORKERS", "2")
+    story_dir = Path(main.get_story_dir("s_par", uid="default_user"))
+    (story_dir / "story.md").write_text("Hero walked into the tower.", encoding="utf-8")
+    for fn in ("characters.md", "locations.md", "items.md"):
+        (story_dir / fn).write_text(f"## {fn[:-3].title()}\n- Entry: steady.", encoding="utf-8")
+
+    barrier = threading.Barrier(2, timeout=5)
+    hits = []
+    lock = threading.Lock()
+
+    def fake_verify(*args, **kwargs):
+        with lock:
+            hits.append(1)
+            n = len(hits)
+        if n <= 2:
+            barrier.wait()  # proves at least 2 files run concurrently
+        return ("OK", "MockVer")
+
+    monkeypatch.setattr(main, "_call_with_full_fallback", fake_verify)
+    assert main.verify_reference_files("s_par", user_id="default_user") is True
+    assert len(hits) == 3
+
+    def fake_fail(*args, **kwargs):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(main, "_call_with_full_fallback", fake_fail)
+    assert main.verify_reference_files("s_par", user_id="default_user") is False
+
+
+def test_round4_windows_reserved_multi_ext_and_firestore_suffix(tmp_path, monkeypatch):
+    from pathlib import Path
+    import main
+    import turn_checkpoints
+
+    assert main._is_synced_story_file("CON.foo.md") is False
+    assert turn_checkpoints.safe_name("CON.foo.md") is False
+
+    monkeypatch.setattr(main, "STORIES_DIR", str(tmp_path))
+    story_dir = Path(main.get_story_dir("s1", uid="u1"))
+    (story_dir / "foo.md.json").write_text("{}", encoding="utf-8")
+    (story_dir / "notes.md").write_text("hello", encoding="utf-8")
+    captured = {}
+
+    class _FakeSnap:
+        exists = False
+        def to_dict(self):
+            return {}
+
+    class _FakeDB:
+        def collection(self, _):
+            return self
+        def document(self, _):
+            return self
+        def get(self):
+            return _FakeSnap()
+        def set(self, payload, merge=False):
+            captured.update(payload)
+
+    monkeypatch.setattr(main, "db_conn_str", "")
+    monkeypatch.setattr(main, "db_firestore", _FakeDB())
+    monkeypatch.setattr(main, "_is_synced_story_file", lambda name: True)
+    main.sync_story_directory_to_firestore("u1", "s1")
+    files = captured.get("files", {})
+    assert "foo.md_json" in files
+    assert "foo_md_json" not in files
+    assert "notes_md" in files
+
+
+def test_round4_live_stream_journal_finish_and_append_oserror(monkeypatch):
+    import threading
+    import time
+    from live_stream import LiveStreams, StreamJournal
+
+    j = StreamJournal("run-1", 0)
+    j.finish()
+    first_ts = j.finished_at
+    assert first_ts is not None
+    time.sleep(0.02)
+    j.finish()
+    assert j.finished_at == first_ts
+    j.file.close()
+
+    # Verify OSError during error-append inside LiveStreams.start doesn't escape
+    ls = LiveStreams()
+    done = threading.Event()
+
+    def failing_append(self, event):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(StreamJournal, "append", failing_append)
+
+    class _ExplodingSource:
+        def __iter__(self):
+            raise RuntimeError("worker crash")
+            yield  # pragma: no cover
+        def close(self):
+            done.set()
+
+    journal = ls.start(("u1", "s1"), "run-err", 0, _ExplodingSource())
+    assert done.wait(timeout=5)
+    for _ in range(50):
+        if journal.finished_at is not None:
+            break
+        time.sleep(0.01)
+    assert journal.failed is True
+    assert journal.finished_at is not None
+    journal.file.close()
+
+
+def test_round4_create_story_sanitized_and_list_files_case_insensitive(tmp_path, monkeypatch):
+    import asyncio
+    from pathlib import Path
+    import main
+
+    monkeypatch.setattr(main, "STORIES_DIR", str(tmp_path))
+    monkeypatch.setattr(main, "db_conn_str", "")
+    monkeypatch.setattr(main, "db_firestore", None)
+    monkeypatch.setattr(main, "restore_story_directory_from_firestore", lambda *a, **kw: None)
+    monkeypatch.setattr(main, "save_story_to_firestore", lambda *a, **kw: True)
+
+    res = asyncio.run(main.create_story(
+        main.CreateStoryInput(name="<b>Dragon</b> Tale"),
+        user_info={"uid": "u_r4", "is_super_admin": False},
+    ))
+    assert res["name"] == "Dragon Tale"
+
+    story_dir = Path(main.get_story_dir(res["id"], uid="u_r4"))
+    (story_dir / "NOTES.MD").write_text("hi", encoding="utf-8")
+    listed = main.list_story_files(res["id"], user_id="u_r4")
+    names = [f["name"] for f in listed["files"]]
+    assert "NOTES.MD" in names
+
+
+def test_round4_google_live_models_continues_on_transient_error(monkeypatch):
+    import io
+    import json
+    import main
+
+    calls = []
+
+    class _FakeResp:
+        def __init__(self, payload):
+            self._buf = io.BytesIO(json.dumps(payload).encode("utf-8"))
+        def read(self):
+            return self._buf.read()
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+
+    def fake_urlopen(req, timeout=8):
+        calls.append(req.full_url)
+        if "key=AIzaFirstBad" in req.full_url:
+            raise TimeoutError("timed out")
+        return _FakeResp({"models": [{"name": "models/gemini-2.5-flash", "supportedGenerationMethods": ["generateContent"]}]})
+
+    monkeypatch.setattr(main.urllib.request, "urlopen", fake_urlopen)
+    res = main.fetch_google_live_models("AIzaFirstBad\nAIzaSecondGood")
+    assert res is not None
+    assert res[0] == "google"
+    assert [m["id"] for m in res[1]] == ["gemini-2.5-flash"]
+    assert len(calls) == 2
+
+
+def test_round4_providers_models_handles_invalid_openai_url_without_500(monkeypatch):
+    import main
+
+    monkeypatch.setattr(main, "load_user_keys", lambda uid: {
+        "openai_api_key": "sk-test-key",
+        "openai_base_url": "http://127.0.0.1:9999/v1",
+        "gemini_api_key": "AIzaGoodKey1234567890",
+    })
+    monkeypatch.setattr(
+        main,
+        "fetch_google_live_models",
+        lambda key: ("google", [{"id": "gemini-2.5-flash", "created": 1000}]),
+    )
+    out = main.get_providers_and_models({"uid": "u_bad_oa"})
+    assert "openai" in out["errors"]
+    assert out["providers"]["google"]["models"] == ["gemini-2.5-flash"]
+
+
+def test_round4_list_user_stories_firestore_title_spacing(monkeypatch):
+    import main
+
+    class _FakeDoc:
+        id = "my-cool-story"
+        def to_dict(self):
+            return {"files": {"story_md": "once"}, "updated_at": 42}
+
+    class _FakeDB:
+        def collection(self, _):
+            return self
+        def document(self, _):
+            return self
+        def stream(self):
+            return [_FakeDoc()]
+
+    monkeypatch.setattr(main, "db_firestore", _FakeDB())
+    stories = main.list_user_stories_firestore("u_fs")
+    assert stories == [{"id": "my-cool-story", "title": "My Cool Story", "updated_at": 42, "size": 4}]

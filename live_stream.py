@@ -43,7 +43,8 @@ class StreamJournal:
 
     def finish(self):
         with self.condition:
-            self.finished_at = time.monotonic()
+            if self.finished_at is None:
+                self.finished_at = time.monotonic()
             self.condition.notify_all()
 
     def read(self, after, detached):
@@ -120,8 +121,11 @@ class LiveStreams:
                             journal.finish()
             except Exception:
                 if not journal.failed:
-                    journal.append('data: ' + json.dumps({'type': 'error', 'message':
-                        'Generation ended unexpectedly. Check the saved story before retrying.'}) + '\n\n')
+                    try:
+                        journal.append('data: ' + json.dumps({'type': 'error', 'message':
+                            'Generation ended unexpectedly. Check the saved story before retrying.'}) + '\n\n')
+                    except OSError:
+                        journal.failed = True
             finally:
                 try:
                     close = getattr(source, 'close', None)
@@ -137,6 +141,10 @@ class LiveStreams:
         except Exception:
             journal.failed = True
             journal.finish()
+            try:
+                journal.file.close()
+            except Exception:
+                pass
             with self.lock:
                 self.records.pop((key, run_id), None)
             raise

@@ -84,7 +84,7 @@ from google import genai
 from google.genai import types
 from difflib import SequenceMatcher
 import hashlib
-import ipaddress
+from concurrent.futures import ThreadPoolExecutor
 
 from runtime_support import (HistoryChanged, read_chat_page, relay_stream, heartbeat_stream,
                              TurnProgress, StoryStreamingResponse, count_ai_turns, recent_ai_text,
@@ -153,11 +153,105 @@ except Exception as fb_err:
 db_conn_str = os.getenv("DATABASE_URL")
 postgres_active = False
 _pg_init_lock = threading.Lock()
+_pg_pool_lock = threading.Lock()
+_pg_pool = None
+_pg_pool_dsn = None
+_pg_conn_last_used: dict[int, float] = {}
+try:
+    import psycopg2 as _initial_psycopg2
+    _PG_INITIAL_CONNECT = _initial_psycopg2.connect
+except Exception:
+    _PG_INITIAL_CONNECT = None
+
+
+class _PooledPgConnection:
+    """Thin proxy returning healthy psycopg2 connections to the pool on close()."""
+
+    def __init__(self, pool, raw_conn):
+        self._pool = pool
+        self._conn = raw_conn
+        self._released = False
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+    def cursor(self, *args, **kwargs):
+        return self._conn.cursor(*args, **kwargs)
+
+    def commit(self):
+        return self._conn.commit()
+
+    def rollback(self):
+        return self._conn.rollback()
+
+    def close(self):
+        if self._released:
+            return
+        self._released = True
+        broken = bool(getattr(self._conn, "closed", 0))
+        if not broken:
+            try:
+                # Reset uncommitted transactions before returning to the shared pool.
+                if getattr(self._conn, "status", 1) != 1:  # STATUS_READY == 1
+                    self._conn.rollback()
+            except Exception:
+                broken = True
+        try:
+            if broken:
+                _pg_conn_last_used.pop(id(self._conn), None)
+            else:
+                _pg_conn_last_used[id(self._conn)] = time.monotonic()
+            self._pool.putconn(self._conn, close=broken)
+        except Exception:
+            _pg_conn_last_used.pop(id(self._conn), None)
+            try:
+                self._conn.close()
+            except Exception:
+                pass
 
 
 def _pg_connect():
     import psycopg2
-    return psycopg2.connect(db_conn_str, connect_timeout=10)
+
+    global _pg_pool, _pg_pool_dsn
+    # Tests monkeypatch psycopg2.connect; bypass pooling whenever connect is replaced.
+    if _PG_INITIAL_CONNECT is None or psycopg2.connect is not _PG_INITIAL_CONNECT:
+        return psycopg2.connect(db_conn_str, connect_timeout=10)
+    from psycopg2 import pool as pg_pool
+    with _pg_pool_lock:
+        if _pg_pool is None or _pg_pool_dsn != db_conn_str:
+            if _pg_pool is not None:
+                try:
+                    _pg_pool.closeall()
+                except Exception:
+                    pass
+            _pg_pool = pg_pool.ThreadedConnectionPool(
+                minconn=1, maxconn=8, dsn=db_conn_str, connect_timeout=10
+            )
+            _pg_pool_dsn = db_conn_str
+            _pg_conn_last_used.clear()
+        active_pool = _pg_pool
+    for attempt in range(2):
+        raw = active_pool.getconn()
+        stale = bool(getattr(raw, "closed", 0))
+        last_used = _pg_conn_last_used.get(id(raw))
+        if not stale and last_used is not None and time.monotonic() - last_used > 60.0:
+            try:
+                with raw.cursor() as cur:
+                    cur.execute("SELECT 1")
+                raw.rollback()
+            except Exception:
+                stale = True
+        if stale:
+            _pg_conn_last_used.pop(id(raw), None)
+            try:
+                active_pool.putconn(raw, close=True)
+            except Exception:
+                pass
+            if attempt == 0:
+                continue
+            return psycopg2.connect(db_conn_str, connect_timeout=10)
+        return _PooledPgConnection(active_pool, raw)
 
 
 def _ensure_postgres_tables(conn):
@@ -337,12 +431,14 @@ def get_current_user_info(request: Request = None, authorization: str = Header(N
         token = authorization.split("Bearer ")[1].strip()
         
         # 1. Try Firebase Admin token verification
+        firebase_email_verified = False
         if firebase_initialized:
             try:
                 decoded = auth.verify_id_token(token)
                 if decoded.get("uid"):
                     user_info["uid"] = decoded["uid"]
                     user_info["email"] = (decoded.get("email") or "").strip().lower()
+                    firebase_email_verified = decoded.get("email_verified") is True
                     user_info["is_guest"] = False
             except Exception as e:
                 pass
@@ -368,8 +464,12 @@ def get_current_user_info(request: Request = None, authorization: str = Header(N
             except Exception as err:
                 pass
 
-    # STRICT SUPER ADMIN CHECK: Only surajssd1000@gmail.com is Super Admin!
-    if user_info["email"] and user_info["email"].lower() == SUPER_ADMIN_EMAIL.lower():
+    # STRICT SUPER ADMIN CHECK: Only verified SUPER_ADMIN_EMAIL is Super Admin!
+    if (
+        user_info["email"]
+        and user_info["email"].lower() == SUPER_ADMIN_EMAIL.lower()
+        and (not firebase_initialized or firebase_email_verified)
+    ):
         user_info["is_super_admin"] = True
     elif (
         not authorization
@@ -556,13 +656,13 @@ def begin_story_turn(story_id: str, uid: str = "default_user", execution: str = 
         return token
 
 
-def end_story_turn(story_id: str, uid: str, token: str) -> None:
+def end_story_turn(story_id: str, uid: str, token: str, outcome: str = None) -> None:
     key = (sanitize_id(uid or "default_user"), sanitize_id(story_id or "untitled"))
     with _active_story_turns_guard:
         current = _active_story_turns.get(key)
         if current and current[0] == token:
             _active_story_turns.pop(key, None)
-            _turn_progress.finish(key, token)
+            _turn_progress.finish(key, token, outcome=outcome)
     clear_stop_request(story_id, uid, token)
 
 
@@ -671,6 +771,9 @@ _NON_PUBLIC_IP_NETWORKS = (
     ipaddress.ip_network("100.64.0.0/10"),   # CGNAT (RFC 6598)
     ipaddress.ip_network("64:ff9b::/96"),    # NAT64 (RFC 6052)
     ipaddress.ip_network("64:ff9b:1::/48"),  # NAT64 local-use (RFC 8215)
+    ipaddress.ip_network("::/96"),           # IPv4-compatible IPv6
+    ipaddress.ip_network("2001::/32"),       # Teredo tunneling
+    ipaddress.ip_network("2002::/16"),       # 6to4 tunneling
 )
 
 
@@ -713,12 +816,15 @@ def validate_openai_base_url(value: str) -> str:
 
     addresses = []
     try:
+        port = parsed.port or 443
+    except ValueError as exc:
+        raise ValueError("OpenAI base URL contains an invalid port") from exc
+    try:
         addresses.append(ipaddress.ip_address(hostname))
     except ValueError:
         if hostname == "api.openai.com":
             return raw.rstrip("/")
         try:
-            port = parsed.port or 443
             addresses = list({
                 ipaddress.ip_address(item[4][0])
                 for item in socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
@@ -1326,7 +1432,7 @@ def get_effective_ai_clients(user_info: dict) -> dict:
     return _clients_from_keys(user_keys)
 
 
-def load_user_keys(uid: str) -> dict:
+def load_user_keys(uid: str, *, strict_cloud: bool = False) -> dict:
     """Load user-specific custom API keys from user_keys.json or Firestore."""
     keys = {
         "gemini_api_key": "",
@@ -1374,6 +1480,8 @@ def load_user_keys(uid: str) -> dict:
                         keys[k] = data[k]
         except Exception as e:
             print(f"[UserKeys Firestore Load Error] {e}")
+            if strict_cloud and not db_conn_str:
+                raise RuntimeError(f"Could not read user settings from Firestore: {e}") from e
 
     # Read from Postgres if configured (retry on demand if startup ping failed).
     if db_conn_str and uid and uid != "default_user":
@@ -1396,6 +1504,8 @@ def load_user_keys(uid: str) -> dict:
                     keys.update({k: v for k, v in db_keys.items() if k in keys and isinstance(v, str)})
         except Exception as e:
             print(f"[UserKeys Postgres Load Error] {e}")
+            if strict_cloud:
+                raise RuntimeError(f"Could not read user settings from Postgres: {e}") from e
         finally:
             if conn is not None:
                 try:
@@ -1406,9 +1516,9 @@ def load_user_keys(uid: str) -> dict:
     return _migrate_legacy_keyless_openai_urls(keys)
 
 def save_user_keys(uid: str, new_keys: dict, clear_keys: list[str] = None):
-    """Save user-specific custom API keys to user_keys.json and Firestore."""
+    """Save user-specific custom API keys to user_keys.json and cloud storage."""
     with _get_user_keys_lock(uid):
-        keys = load_user_keys(uid)
+        keys = load_user_keys(uid, strict_cloud=True)
         previous_keys = keys.copy()
         secret_fields = {
             "gemini_api_key", "openai_api_key", "openrouter_api_key",
@@ -1476,27 +1586,8 @@ def save_user_keys(uid: str, new_keys: dict, clear_keys: list[str] = None):
         key_file = get_user_keys_file(uid)
         _atomic_write_json(key_file, keys, indent=2)
 
-        if db_firestore and uid and uid != "default_user":
-            fs_err = None
-            for attempt in range(2):
-                try:
-                    doc_ref = db_firestore.collection("users").document(uid).collection("settings").document("keys")
-                    doc_ref.set(keys, merge=True)
-                    fs_err = None
-                    break
-                except Exception as e:
-                    fs_err = e
-                    print(f"[UserKeys Firestore Save Error] {e}")
-                    if attempt == 0:
-                        time.sleep(0.15)
-            if fs_err is not None and not db_conn_str:
-                # Roll back local JSON cache so disk never holds unpersisted cloud changes.
-                try:
-                    _atomic_write_json(key_file, previous_keys, indent=2)
-                except Exception:
-                    pass
-                raise RuntimeError(f"Could not save user settings to Firestore: {fs_err}") from fs_err
-
+        # Persist primary Postgres store before secondary Firestore mirror so a Postgres
+        # failure never leaves unconfirmed keys stranded in Firestore.
         if db_conn_str and uid and uid != "default_user":
             global postgres_active
             pg_err = None
@@ -1536,6 +1627,27 @@ def save_user_keys(uid: str, new_keys: dict, clear_keys: list[str] = None):
                 except Exception:
                     pass
                 raise RuntimeError(f"Could not save user settings to Postgres: {pg_err}") from pg_err
+
+        if db_firestore and uid and uid != "default_user":
+            fs_err = None
+            for attempt in range(2):
+                try:
+                    doc_ref = db_firestore.collection("users").document(uid).collection("settings").document("keys")
+                    doc_ref.set(keys, merge=True)
+                    fs_err = None
+                    break
+                except Exception as e:
+                    fs_err = e
+                    print(f"[UserKeys Firestore Save Error] {e}")
+                    if attempt == 0:
+                        time.sleep(0.15)
+            if fs_err is not None and not db_conn_str:
+                # Roll back local JSON cache so disk never holds unpersisted cloud changes.
+                try:
+                    _atomic_write_json(key_file, previous_keys, indent=2)
+                except Exception:
+                    pass
+                raise RuntimeError(f"Could not save user settings to Firestore: {fs_err}") from fs_err
 
         return keys
 
@@ -1584,7 +1696,7 @@ def _is_synced_story_file(name: str) -> bool:
             and not name.lower().startswith("temp_")
             and name.lower().endswith((".md", ".json"))
             and not any(char in name for char in ("/", "\\", ":"))
-            and name.rsplit(".", 1)[0].casefold() not in WINDOWS_RESERVED_NAMES)
+            and name.split(".", 1)[0].casefold() not in WINDOWS_RESERVED_NAMES)
 
 
 def _read_local_story_files(story_dir: str) -> dict:
@@ -1619,7 +1731,7 @@ def _read_postgres_story(uid: str, story_id: str, local_dir: str = None):
             rows = cur.fetchall()
         files = {name: content for name, content, _, _ in rows if _is_synced_story_file(name)}
         updated_at = max((float(row[2] or 0) for row in rows), default=0.0)
-        title = next((row[3] for row in rows if row[0] == "story.md" and row[3]), None)
+        title = next((row[3] for row in rows if row[0].casefold() == "story.md" and row[3]), None)
         return files, updated_at, title
     finally:
         conn.close()
@@ -1638,7 +1750,8 @@ def _write_postgres_story(uid: str, story_id: str, files: dict, title: str = Non
                     return None
             sync_timestamp = time.time()
             if not title:
-                title = next((line[2:].strip() for line in files.get("story.md", "").splitlines() if line.startswith("# ")), None)
+                story_body = next((c for n, c in files.items() if n.casefold() == "story.md"), "")
+                title = next((line[2:].strip() for line in story_body.splitlines() if line.startswith("# ")), None)
             if title:
                 title = str(title).strip()[:255] or None
             for name, content in files.items():
@@ -1648,7 +1761,7 @@ def _write_postgres_story(uid: str, story_id: str, files: dict, title: str = Non
                     ON CONFLICT (uid, story_id, file_name)
                     DO UPDATE SET content = EXCLUDED.content, updated_at = EXCLUDED.updated_at,
                                   title = COALESCE(EXCLUDED.title, user_stories.title)
-                """, (uid, story_id, name, content, sync_timestamp, title if name == "story.md" else None))
+                """, (uid, story_id, name, content, sync_timestamp, title if name.casefold() == "story.md" else None))
             cur.execute("SELECT file_name FROM user_stories WHERE uid = %s AND story_id = %s", (uid, story_id))
             stale_names = [row[0] for row in cur.fetchall() if row[0] not in files]
             if stale_names:
@@ -1673,9 +1786,10 @@ def _write_postgres_story_directory(uid: str, story_id: str, story_dir: str, tit
     if not names:
         return None, 0
 
-    if not title and "story.md" in names:
+    story_file_name = next((n for n in names if n.casefold() == "story.md"), None)
+    if not title and story_file_name:
         try:
-            with open(os.path.join(story_dir, "story.md"), "r", encoding="utf-8", newline="") as handle:
+            with open(os.path.join(story_dir, story_file_name), "r", encoding="utf-8", newline="") as handle:
                 for line in handle:
                     if line.startswith("# "):
                         title = line[2:].strip()
@@ -1700,7 +1814,7 @@ def _write_postgres_story_directory(uid: str, story_id: str, story_dir: str, tit
                     ON CONFLICT (uid, story_id, file_name)
                     DO UPDATE SET content = EXCLUDED.content, updated_at = EXCLUDED.updated_at,
                                   title = COALESCE(EXCLUDED.title, user_stories.title)
-                """, (uid, story_id, name, content, sync_timestamp, title if name == "story.md" else None))
+                """, (uid, story_id, name, content, sync_timestamp, title if name.casefold() == "story.md" else None))
                 content = None
             cur.execute("SELECT file_name FROM user_stories WHERE uid = %s AND story_id = %s", (uid, story_id))
             stale_names = [row[0] for row in cur.fetchall() if row[0] not in names]
@@ -1746,13 +1860,34 @@ def _restore_story_snapshot(uid: str, story_id: str, files: dict, updated_at: fl
             return
         for name, content in files.items():
             _atomic_write_text(os.path.join(story_dir, name), content)
-        if storage == "postgres":
-            for name in os.listdir(story_dir):
-                path = os.path.join(story_dir, name)
-                if _is_synced_story_file(name) and name not in files and os.path.isfile(path):
-                    os.remove(path)
+        # Purge stale local files missing from cloud snapshot across both Postgres and Firestore;
+        # compare case-insensitively on Windows so NTFS casing never deletes restored files.
+        files_cf = {name.casefold() for name in files}
+        for name in os.listdir(story_dir):
+            path = os.path.join(story_dir, name)
+            is_stale = (name.casefold() not in files_cf) if os.name == "nt" else (name not in files)
+            if _is_synced_story_file(name) and is_stale and os.path.isfile(path):
+                os.remove(path)
         _write_story_sync_timestamp(story_dir, updated_at, storage)
         print(f"[{storage.title()} Sync] Restored {len(files)} files for story {story_id}")
+
+
+def _purge_deleted_story_cache(story_dir: str) -> None:
+    """Remove stale cached story files after Postgres confirms remote deletion."""
+    if not os.path.isdir(story_dir):
+        return
+    for name in os.listdir(story_dir):
+        path = os.path.join(story_dir, name)
+        if os.path.isfile(path) and (
+            _is_synced_story_file(name)
+            or name.casefold() in {SYNC_META_FILE.casefold(), UNDO_JOURNAL.casefold()}
+        ):
+            os.remove(path)
+    try:
+        if not os.listdir(story_dir):
+            os.rmdir(story_dir)
+    except OSError:
+        pass
 
 
 def restore_story_directory_from_firestore(uid: str, story_id: str):
@@ -1780,6 +1915,7 @@ def _restore_story_directory(uid: str, story_id: str):
                 _restore_story_snapshot(uid, story_id, files, updated_at, "postgres")
                 return
             if _story_sync_state(story_dir).get("storage") == "postgres":
+                _purge_deleted_story_cache(story_dir)
                 return  # Never resurrect a removed primary story from legacy data.
         except Exception as exc:
             print(f"[Postgres Restore Error] {exc}")
@@ -1847,7 +1983,10 @@ def sync_story_directory_to_firestore(uid: str, story_id: str, title: str = None
                 doc_ref = db_firestore.collection("users").document(uid).collection("stories").document(story_id)
                 sync_timestamp = time.time()
                 payload = {"updated_at": sync_timestamp,
-                           "files": {name.replace(".json", "_json").replace(".md", "_md"): text for name, text in files.items()}}
+                           "files": {
+                               (name[:-5] + "_json" if name.endswith(".json") else name[:-3] + "_md" if name.endswith(".md") else name): text
+                               for name, text in files.items()
+                           }}
                 if title:
                     payload["title"] = title
                 if doc_ref.get().exists:
@@ -1885,7 +2024,7 @@ def list_user_stories_firestore(uid: str) -> list:
                 files = data.get("files") or {}
                 stories.append({
                     "id": doc.id,
-                    "title": data.get("title", doc.id.capitalize()),
+                    "title": data.get("title", doc.id.replace("-", " ").title()),
                     "updated_at": data.get("updated_at", 0),
                     "size": sum(len(str(v)) for v in files.values())
                 })
@@ -2233,6 +2372,7 @@ def run_user_task_completion(system_prompt: str, user_prompt: str, user_info: di
         {"role": "system", "content": system_prompt},
         {"role": "user", "content": user_prompt},
     ]
+    last_error = None
 
     # Check if a custom pipeline model is configured for this task label
     target_model = ""
@@ -2274,6 +2414,7 @@ def run_user_task_completion(system_prompt: str, user_prompt: str, user_info: di
                             if resp.text and resp.text.strip():
                                 return resp.text, f"Configured/{_t}"
                         except Exception as e:
+                            last_error = e
                             print(f"  [{label}] Configured GenAI/{_t} note: {e}")
             elif _ov_prov == "openai":
                 oa = active_clients.get("openai_client")
@@ -2293,6 +2434,7 @@ def run_user_task_completion(system_prompt: str, user_prompt: str, user_info: di
                         if res.strip():
                             return res, f"Configured/{_t}"
                     except Exception as e:
+                        last_error = e
                         print(f"  [{label}] Configured OpenAI/{_t} note: {e}")
             elif _ov_prov == "keyless":
                 keyless = active_clients.get("keyless_openai_client")
@@ -2341,6 +2483,7 @@ def run_user_task_completion(system_prompt: str, user_prompt: str, user_info: di
                         if res.strip():
                             return res, f"Configured/{_t}"
                     except Exception as e:
+                        last_error = e
                         print(f"  [{label}] Configured {_ov_prov}/{_t} note: {e}")
         else:
             _google_style = _tl.startswith(("gemini", "gemma", "learnlm", "imagen")) and "/" not in _t
@@ -2361,6 +2504,7 @@ def run_user_task_completion(system_prompt: str, user_prompt: str, user_info: di
                             if resp.text and resp.text.strip():
                                 return resp.text, f"Configured/{_t}"
                         except Exception as e:
+                            last_error = e
                             print(f"  [{label}] Configured GenAI/{_t} note: {e}")
             else:
                 # 2. OpenAI-compatible providers. Catalog-style ids live on
@@ -2378,6 +2522,7 @@ def run_user_task_completion(system_prompt: str, user_prompt: str, user_info: di
                         if res.strip():
                             return res, f"Configured/{_t}"
                     except Exception as e:
+                        last_error = e
                         print(f"  [{label}] Configured OpenAI/{_t} note: {e}")
 
                 if active_clients.get("nvidia_client") and _catalog_style:
@@ -2390,6 +2535,7 @@ def run_user_task_completion(system_prompt: str, user_prompt: str, user_info: di
                         if res.strip():
                             return res, f"Configured/{_t}"
                     except Exception as e:
+                        last_error = e
                         print(f"  [{label}] Configured NVIDIA/{_t} note: {e}")
 
                 for provider_name, client_key in (("Groq", "groq_client"), ("OpenRouter", "openrouter_client")):
@@ -2406,6 +2552,7 @@ def run_user_task_completion(system_prompt: str, user_prompt: str, user_info: di
                         if res.strip():
                             return res, f"Configured/{provider_name}/{_t}"
                     except Exception as e:
+                        last_error = e
                         print(f"  [{label}] Configured {provider_name}/{_t} note: {e}")
 
     # Fallback to Super Admin system chain when available, or user Settings keys
@@ -2421,8 +2568,8 @@ def run_user_task_completion(system_prompt: str, user_prompt: str, user_info: di
                     )
                     if resp.text and resp.text.strip():
                         return resp.text, f"UserGemini/{m}"
-                except Exception:
-                    pass
+                except Exception as e:
+                    last_error = e
 
     if active_clients.get("openai_client"):
         c = active_clients["openai_client"]
@@ -2433,8 +2580,8 @@ def run_user_task_completion(system_prompt: str, user_prompt: str, user_info: di
                 resp = _chat_completions_with_temp_fallback(c.chat.completions.create, **kwargs)
                 res = resp.choices[0].message.content or ""
                 if res.strip(): return res, f"UserOpenAI/{m}"
-            except Exception:
-                pass
+            except Exception as e:
+                last_error = e
 
     if active_clients.get("keyless_openai_client"):
         c = active_clients["keyless_openai_client"]
@@ -2445,8 +2592,8 @@ def run_user_task_completion(system_prompt: str, user_prompt: str, user_info: di
                 resp = _chat_completions_with_temp_fallback(c.chat.completions.create, **kwargs)
                 res = resp.choices[0].message.content or ""
                 if res.strip(): return res, f"UserMercury/{m}"
-            except Exception:
-                pass
+            except Exception as e:
+                last_error = e
 
     if active_clients.get("nvidia_client"):
         c = active_clients["nvidia_client"]
@@ -2462,8 +2609,8 @@ def run_user_task_completion(system_prompt: str, user_prompt: str, user_info: di
                 res = resp.choices[0].message.content or ""
                 if res.strip():
                     return res, f"UserNVIDIA/{m}"
-            except Exception:
-                pass
+            except Exception as e:
+                last_error = e
 
     if active_clients.get("groq_client"):
         c = active_clients["groq_client"]
@@ -2478,8 +2625,8 @@ def run_user_task_completion(system_prompt: str, user_prompt: str, user_info: di
                 res = resp.choices[0].message.content or ""
                 if res.strip():
                     return res, f"UserGroq/{m}"
-            except Exception:
-                pass
+            except Exception as e:
+                last_error = e
 
     if active_clients.get("openrouter_client"):
         c = active_clients["openrouter_client"]
@@ -2495,11 +2642,14 @@ def run_user_task_completion(system_prompt: str, user_prompt: str, user_info: di
                 res = resp.choices[0].message.content or ""
                 if res.strip():
                     return res, f"UserOpenRouter/{m}"
-            except Exception:
-                pass
+            except Exception as e:
+                last_error = e
 
     if user_info.get("is_super_admin"):
         return _call_with_full_fallback(system_prompt, user_prompt, temperature=temperature, label=label)
+
+    if last_error is not None:
+        raise last_error
 
     raise Exception("No active API keys found for standard user. Please enter your API key in Settings (⚙️).")
 
@@ -3197,14 +3347,25 @@ def normalize_character_entry(line: str, *, require_physical: bool = True) -> tu
         return None, None
     raw_name, raw_description = stripped.split(":", 1)
     is_update_entry = bool(re.search(r"\(\s*update\s*\)\s*$", raw_name.strip(), flags=re.IGNORECASE))
-    name = re.sub(r"\s*\(update\)\s*$", "", raw_name.strip(), flags=re.IGNORECASE)
+    name = re.sub(r"\s*\(\s*update\s*\)\s*$", "", raw_name.strip(), flags=re.IGNORECASE)
     description = sanitize_character_description(raw_description)
-    if not name or not description:
+    if not name or not description or _is_prompt_echo(line):
         return None, None
     if not is_physical_character_description(description):
-        if require_physical or is_update_entry or _is_prompt_echo(line):
+        if require_physical or is_update_entry:
             return None, None
     return name.casefold(), f"- {name}: {description}"
+
+_CHAR_GROUP_HEADING_RE = re.compile(
+    r"^(?:main|supporting|minor|secondary|side|other|recurring|background)\b|"
+    r"\b(?:cast|characters|npcs|allies|family|villains|roster|group)\b",
+    re.IGNORECASE,
+)
+_CHAR_ATTR_PREFIX_CF = {
+    "appearance", "physical", "physically", "looks like", "age", "hair",
+    "eyes", "skin", "build", "height", "voice", "species", "description", "notes",
+}
+
 
 def compact_character_content(text: str) -> str:
     """Collapse character notes down to one stable cast-sheet entry per character."""
@@ -3217,6 +3378,21 @@ def compact_character_content(text: str) -> str:
     def flush_current_character():
         nonlocal current_name, current_lines
         if not current_name:
+            return
+        # Handle ### Section headings that group multiple '- Character: desc' bullets
+        # instead of describing a single named character.
+        bullet_entries = []
+        for ln in current_lines:
+            parsed_key, parsed_norm = normalize_character_entry(ln, require_physical=False)
+            if parsed_key and parsed_key not in _CHAR_ATTR_PREFIX_CF and parsed_key != current_name.casefold():
+                bullet_entries.append((parsed_key, parsed_norm))
+        if len(bullet_entries) >= 2 or (len(bullet_entries) == 1 and _CHAR_GROUP_HEADING_RE.search(current_name)):
+            for parsed_key, parsed_norm in bullet_entries:
+                if parsed_key not in seen:
+                    seen.add(parsed_key)
+                    entries.append(parsed_norm)
+            current_name = None
+            current_lines = []
             return
         description = extract_physical_character_description(current_name, current_lines)
         key = current_name.casefold()
@@ -3232,7 +3408,8 @@ def compact_character_content(text: str) -> str:
             continue
         if stripped.startswith("## "):
             flush_current_character()
-            header = stripped
+            if not header:
+                header = stripped
             continue
         if stripped.startswith("### "):
             flush_current_character()
@@ -3784,8 +3961,7 @@ def list_stories(user_id: str = Depends(get_current_user_id)):
         conn = None
         pg_ids = set()
         try:
-            import psycopg2
-            conn = psycopg2.connect(db_conn_str, connect_timeout=10)
+            conn = _pg_connect()
             with conn.cursor() as cur:
                 cur.execute("""
                     SELECT story_id, MAX(title) as title, MAX(updated_at) as updated_at,
@@ -3831,7 +4007,7 @@ def list_stories(user_id: str = Depends(get_current_user_id)):
                 if sid not in pg_ids:
                     sync_state = _story_sync_state(os.path.join(user_dir, sid))
                     if sync_state.get("storage") == "postgres" and not sync_state.get("pending_upload"):
-                        seen_ids.discard(sid)
+                        # Keep sid in seen_ids so legacy Firestore doesn't resurrect deleted PG stories.
                         story_by_id.pop(sid, None)
                         continue
                 filtered.append(entry)
@@ -3921,7 +4097,7 @@ async def create_story(input_data: CreateStoryInput, user_info: dict = Depends(r
                         pass
             raise
 
-    return {"id": safe_id, "name": input_data.name}
+    return {"id": safe_id, "name": safe_title}
 
 @app.delete("/story/{story_id}")
 async def delete_story(story_id: str, user_info: dict = Depends(require_authenticated_user)):
@@ -4097,20 +4273,26 @@ def get_summary(story_id: str, user_id: str = Depends(get_current_user_id)):
     with open(path, "r", encoding="utf-8") as f:
         return {"summary": f.read()}
 
+def _sync_or_raise_503(user_id: str, story_id: str, fail_detail: str) -> None:
+    """Persist local story mutations to cloud storage, retrying once before raising HTTP 503."""
+    synced = sync_story_directory_to_firestore(user_id, story_id)
+    if synced is False:
+        time.sleep(0.5)
+        synced = sync_story_directory_to_firestore(user_id, story_id)
+    if synced is False:
+        raise HTTPException(status_code=503, detail=fail_detail)
+
+
 def _persist_story_edit(user_id: str, story_id: str, write_fn):
     """Run a user story file edit under the story lock and persist it to cloud storage."""
     with get_story_lock(story_id, user_id):
         restore_story_directory_from_firestore(user_id, story_id)
         result = write_fn()
-        synced = sync_story_directory_to_firestore(user_id, story_id)
-        if synced is False:
-            time.sleep(0.5)
-            synced = sync_story_directory_to_firestore(user_id, story_id)
-        if synced is False:
-            raise HTTPException(
-                status_code=503,
-                detail="Saved locally, but cloud storage sync failed. Please try saving again so your edits are preserved.",
-            )
+        _sync_or_raise_503(
+            user_id,
+            story_id,
+            "Saved locally, but cloud storage sync failed. Please try saving again so your edits are preserved.",
+        )
         return result
 
 
@@ -4262,7 +4444,7 @@ def list_story_files(story_id: str, user_id: str = Depends(get_current_user_id))
     files = []
     if os.path.isdir(story_dir):
         for name in os.listdir(story_dir):
-            if not name.endswith(".md") and name != "chat_log.json":
+            if not name.lower().endswith(".md") and name != "chat_log.json":
                 continue
             full = os.path.join(story_dir, name)
             if not os.path.isfile(full):
@@ -4724,9 +4906,9 @@ def refine_with_rules_stream(generated_text: str, rules_text: str, style_text: s
         eff = get_effective_ai_clients(user_info)
         is_admin = eff.get("is_super_admin", False)
         
-        active_genai_clients = eff.get("genai_clients")
-        if (active_genai_clients is None or len(active_genai_clients) == 0) and is_admin:
-            active_genai_clients = clients
+        active_genai_clients = eff.get("genai_clients") or []
+        if not active_genai_clients and is_admin:
+            active_genai_clients = clients or []
             
         active_nvidia_client = eff.get("nvidia_client")
         if not active_nvidia_client and is_admin:
@@ -4749,7 +4931,7 @@ def refine_with_rules_stream(generated_text: str, rules_text: str, style_text: s
         is_admin = True
         active_openai_client = official_openai_client
         active_keyless_openai_client = None
-        active_genai_clients = clients
+        active_genai_clients = clients or []
         active_nvidia_client = nvidia_client
         active_nokey_client = nokey_client
 
@@ -5019,7 +5201,8 @@ def refine_with_rules_stream(generated_text: str, rules_text: str, style_text: s
                 nokey_models=NOKEY_TASK_MODELS,
             )
         result = (result or "").strip()
-        if result:
+        visible = strip_thought_tags(result, filter_reasoning_lines=False).strip()
+        if visible:
             print(f"  [RulesEditor] Got {len(result)} chars from {model_used} (non-streamed fallback)")
             yield result
             return
@@ -5150,23 +5333,21 @@ What inventory changes occurred? Return JSON array only."""
             match = _re.search(r'```(?:json)?\s*([\s\S]*?)```', json_text)
             if match:
                 json_text = match.group(1).strip()
-        # If still not valid JSON, try to find JSON array in the text
-        if not json_text.startswith("["):
-            import re as _re
-            # Find the last JSON array in the response
-            matches = list(_re.finditer(r'\[\s*(?:\{[\s\S]*?\}\s*,?\s*)*\]', json_text))
-            if matches:
-                json_text = matches[-1].group(0)
-            elif "[]" in json_text:
-                json_text = "[]"
-            else:
-                # Last resort: look for any [ ... ] block
-                bracket_start = json_text.rfind("[")
-                bracket_end = json_text.rfind("]")
-                if bracket_start >= 0 and bracket_end > bracket_start:
-                    json_text = json_text[bracket_start:bracket_end + 1]
-        
-        changes = json.loads(json_text)
+        # Extract the outermost JSON array safely even when preamble/trailing prose
+        # or braces/brackets like "[CONSUMED]" appear inside strings.
+        decoder = json.JSONDecoder()
+        changes = None
+        for idx, ch in enumerate(json_text):
+            if ch != "[":
+                continue
+            try:
+                candidate, _ = decoder.raw_decode(json_text, idx)
+                if isinstance(candidate, list):
+                    changes = candidate
+            except json.JSONDecodeError:
+                continue
+        if changes is None:
+            changes = json.loads(json_text)
         
         if not changes or not isinstance(changes, list):
             print(f"  [INVENTORY] No changes detected [OK]")
@@ -5249,19 +5430,21 @@ What inventory changes occurred? Return JSON array only."""
                             body, existing_loc = _split_location_tag(line)
                             status_match = _re.search(r'\[(ACTIVE|CONSUMED|DESTROYED|LOST|GIVEN|USED)\]', body)
                             status_tag = status_match.group(0) if status_match else "[ACTIVE]"
+                            existing_qty_match = _re.search(r'\[qty:[^\]]*\]', body)
+                            effective_qty = qty_label or (existing_qty_match.group(0) if existing_qty_match else "")
                             cleaned = _re.sub(r'\[qty:[^\]]*\]', '', body).strip()
                             cleaned = _re.sub(r'\[(ACTIVE|CONSUMED|DESTROYED|LOST|GIVEN|USED)\]', '', cleaned).strip()
                             if ":" in cleaned:
                                 parts = cleaned.split(":", 1)
-                                head = " ".join(part for part in (parts[0].rstrip(), qty_label, status_tag) if part)
+                                head = " ".join(part for part in (parts[0].rstrip(), effective_qty, status_tag) if part)
                                 suffix = f" ({reason})" if reason else ""
                                 updated_line = f"{head}:{parts[1]}{suffix}"
                             else:
-                                updated_line = " ".join(part for part in (cleaned, qty_label, status_tag) if part)
+                                updated_line = " ".join(part for part in (cleaned, effective_qty, status_tag) if part)
                             final_loc = new_location or existing_loc
                             lines[i] = _apply_location_tag(updated_line, final_loc)
                             modified = True
-                            print(f"    ~ QTY: {item_name} → {qty_label}" + (f" (Last: {final_loc})" if final_loc else ""))
+                            print(f"    ~ QTY: {item_name} → {effective_qty}" + (f" (Last: {final_loc})" if final_loc else ""))
                             break
                     updated_items = "\n".join(lines)
             return updated_items, modified
@@ -5269,19 +5452,22 @@ What inventory changes occurred? Return JSON array only."""
         # Re-read the latest items.md under lock before committing updates.
         with get_story_lock(story_id, user_id):
             if not os.path.exists(items_path):
-                return
+                return True
             with open(items_path, "r", encoding="utf-8") as f:
                 latest_items = f.read().strip()
             updated_items, modified = _apply_changes(latest_items or current_items)
             if modified:
                 _atomic_write_text(items_path, clean_text(updated_items))
                 print(f"  [INVENTORY] items.md updated successfully!")
+        return True
         
     except json.JSONDecodeError as e:
         print(f"  [INVENTORY] Returned invalid JSON: {e}")
         print(f"  [INVENTORY] Raw response: {(result or '')[:200]}")
+        return False
     except Exception as e:
         print(f"  [INVENTORY] Failed (non-critical): {e}")
+        return False
 
 
 def verify_reference_files(story_id: str, user_id: str = "default_user", user_info: dict = None):
@@ -5452,7 +5638,7 @@ def verify_reference_files(story_id: str, user_id: str = "default_user", user_in
             if json_start != -1 and json_end > json_start:
                 json_str = result[json_start:json_end]
                 patches = json.loads(json_str)
-                if isinstance(patches, list):
+                if isinstance(patches, list) and (len(patches) == 0 or all(isinstance(p, dict) for p in patches)):
                     if len(patches) == 0:
                         print(f"  [VERIFY] {filename} is accurate [OK]")
                         return True
@@ -5669,18 +5855,36 @@ def verify_reference_files(story_id: str, user_id: str = "default_user", user_in
                         _apply_full_rewrite_with_protection(retry_result, filename, file_path, current_content)
                     except Exception as retry_err:
                         print(f"  [VERIFY] {filename} retry-as-rewrite failed: {retry_err} — keeping original")
+                        with failed_lock:
+                            failed_files.append(filename)
             except Exception as verify_err:
                 print(f"  [VERIFY] {filename} — all providers failed: {verify_err}")
+                with failed_lock:
+                    failed_files.append(filename)
 
         except Exception as e:
             print(f"  [VERIFY] {filename} failed: {e}")
+            return False
+        return True
 
-    # Run sequentially: parallel verifier calls exhausted per-user rate limits and
-    # the assigned model argument was never actually used by the completion path.
-    for filename in files_to_verify:
-        verify_single_file(filename)
+    failed_files = []
+    failed_lock = threading.Lock()
+    # Cap parallel verification gently (default 2, max 4) to speed up multi-file passes
+    # without blowing per-user RPM limits; set VERIFY_MAX_WORKERS=1 for strict free tiers.
+    try:
+        verify_workers = max(1, min(int(os.getenv("VERIFY_MAX_WORKERS", "2")), 4))
+    except ValueError:
+        verify_workers = 2
+    if verify_workers > 1 and len(files_to_verify) > 1:
+        with ThreadPoolExecutor(max_workers=min(verify_workers, len(files_to_verify))) as pool:
+            results = list(pool.map(verify_single_file, files_to_verify))
+        all_ok = all(r is not False for r in results) and not failed_files
+    else:
+        results = [verify_single_file(filename) for filename in files_to_verify]
+        all_ok = all(r is not False for r in results) and not failed_files
 
     print("[VERIFY] All reference file verifications complete.")
+    return all_ok
 
 
 def generate_with_fallback(prompt: str, nvidia_models: list = None, nvidia_use_thinking: bool = True, nokey_models: list = None):
@@ -5753,7 +5957,9 @@ def generate_with_fallback(prompt: str, nvidia_models: list = None, nvidia_use_t
                     messages=[{"role": "user", "content": prompt}],
                     temperature=1.0,
                 )
-                return response.choices[0].message.content, f"Groq/{model}"
+                content = response.choices[0].message.content or ""
+                if content.strip():
+                    return content, f"Groq/{model}"
             except Exception as e:
                 print(f"  Groq {model} failed: {e}")
 
@@ -5769,7 +5975,9 @@ def generate_with_fallback(prompt: str, nvidia_models: list = None, nvidia_use_t
                     temperature=1.0,
                 )
                 if response.choices:
-                    return response.choices[0].message.content, f"OpenRouter/{model}"
+                    content = response.choices[0].message.content or ""
+                    if content.strip():
+                        return content, f"OpenRouter/{model}"
             except Exception as e:
                 print(f"  OpenRouter {model} failed: {e}")
                 # Continue to next free model if this one fails (e.g. rate limit)
@@ -5786,7 +5994,9 @@ def generate_with_fallback(prompt: str, nvidia_models: list = None, nvidia_use_t
                     temperature=1.0,
                 )
                 if response.choices:
-                    return response.choices[0].message.content, f"HuggingFace/{model}"
+                    content = response.choices[0].message.content or ""
+                    if content.strip():
+                        return content, f"HuggingFace/{model}"
             except Exception as e:
                 print(f"  Hugging Face {model} failed: {e}")
 
@@ -5802,7 +6012,9 @@ def generate_with_fallback(prompt: str, nvidia_models: list = None, nvidia_use_t
                     temperature=1.0,
                 )
                 if response.choices:
-                    return response.choices[0].message.content, f"Cerebras/{model}"
+                    content = response.choices[0].message.content or ""
+                    if content.strip():
+                        return content, f"Cerebras/{model}"
             except Exception as e:
                 print(f"  Cerebras {model} failed: {e}")
 
@@ -5829,7 +6041,8 @@ def generate_with_fallback(prompt: str, nvidia_models: list = None, nvidia_use_t
                     contents=prompt,
                     config=gen_config
                 )
-                return response.text, model_name
+                if getattr(response, "text", None) and response.text.strip():
+                    return response.text, model_name
             except Exception as e:
                 err_str = str(e)
                 print(f"  Model {model_name} failed: {err_str}", flush=True)
@@ -6258,20 +6471,24 @@ def _finalize_genai_stream(raw_stream, label: str, *, thinks: bool = False):
         raise
 
 
-def stream_with_fallback(system_msg: str, user_msg: str, skip_nokey_models=None, skip_thinking_models: bool = False, nvidia_models: list = None, selected_provider: str = None, selected_model: str = None, user_info: dict = None):
+def stream_with_fallback(system_msg: str, user_msg: str, skip_nokey_models=None, skip_thinking_models: bool = False, nvidia_models: list = None, selected_provider: str = None, selected_model: str = None, user_info: dict = None, skip_models=None):
     """Try user selected provider/model first, then fallback: NVIDIA -> Google GenAI -> OpenAI/Keyless -> Groq -> OpenRouter -> Cerebras.
     Returns (stream, model_name, is_thinking) where is_thinking indicates the model may think for a while."""
     nvidia_models = nvidia_models or NVIDIA_STORY_STREAM_MODELS
     skip_nokey_models = set(skip_nokey_models or [])
+    _skip_models = set(skip_models or ())
+
+    def _is_skipped(model_id: str, *labels: str) -> bool:
+        return bool(model_id in _skip_models or any(lbl in _skip_models for lbl in labels))
     
     # Resolve user-specific AI clients (ALL providers: Gemini, OpenAI, NVIDIA, Groq, OpenRouter)
     if user_info:
         _eff = get_effective_ai_clients(user_info)
         is_admin = _eff.get("is_super_admin", False)
         
-        active_genai_clients = _eff.get("genai_clients")
-        if (active_genai_clients is None or len(active_genai_clients) == 0) and is_admin:
-            active_genai_clients = clients
+        active_genai_clients = _eff.get("genai_clients") or []
+        if not active_genai_clients and is_admin:
+            active_genai_clients = clients or []
             
         active_nvidia_client = _eff.get("nvidia_client")
         if not active_nvidia_client and is_admin:
@@ -6307,7 +6524,7 @@ def stream_with_fallback(system_msg: str, user_msg: str, skip_nokey_models=None,
             active_cerebras_client = cerebras_client
     else:
         is_admin = True
-        active_genai_clients = clients
+        active_genai_clients = clients or []
         active_nvidia_client = nvidia_client
         active_nokey_client = nokey_client
         active_groq_client = groq_client
@@ -6377,8 +6594,10 @@ def stream_with_fallback(system_msg: str, user_msg: str, skip_nokey_models=None,
             g_models = [target_model] if target_model else _google_candidates()
             for key_idx, c in enumerate(active_genai_clients):
                 for m_name in g_models:
+                    base_m = m_name.replace("models/", "")
+                    if _is_skipped(m_name, base_m, f"Google/{base_m}"):
+                        continue
                     try:
-                        base_m = m_name.replace("models/", "")
                         _thinks = is_thinking_model(base_m)
                         print(f"=== Streaming User Selected Google GenAI ({base_m}) ===", flush=True)
                         stream = c.models.generate_content_stream(
@@ -6629,9 +6848,13 @@ def stream_with_fallback(system_msg: str, user_msg: str, skip_nokey_models=None,
             except Exception as err:
                 print(f"  Configured OpenRouter {story_model_override} failed: {err}")
 
+    errors = []
+
     # 0. Try NVIDIA FIRST for story generation (deepseek-v4-pro primary)
     if active_nvidia_client:
         for model in _nvidia_candidates():
+            if _is_skipped(model, f"NVIDIA/{model}"):
+                continue
             try:
                 context_mode = nvidia_model_context_mode(model)
                 if context_mode == "extendable_1m" and approx_tokens > 262144:
@@ -6640,17 +6863,15 @@ def stream_with_fallback(system_msg: str, user_msg: str, skip_nokey_models=None,
                 print(f"=== Streaming with NVIDIA ({model}) ===")
                 _model_thinks = nvidia_model_thinks(model)
                 request_kwargs = build_nvidia_request_kwargs(model, 1.0, stream=True)
-                stream = _retry_on_429(
-                    lambda model=model, rk=request_kwargs: active_nvidia_client.chat.completions.create(
-                        messages=chat_messages,
-                        **rk,
-                    ),
-                    label=f"NVIDIA/{model}",
+                stream = active_nvidia_client.chat.completions.create(
+                    messages=chat_messages,
+                    **request_kwargs,
                 )
                 if _model_thinks:
                     print(f"  -> NVIDIA thinking model; returning stream immediately.")
                 return _finalize_compat_stream(stream, f"NVIDIA/{model}", thinks=_model_thinks)
             except Exception as e:
+                errors.append(f"NVIDIA/{model}: {e}")
                 print(f"  NVIDIA {model} streaming failed: {e}")
 
     # 1. Fallback to Nokey
@@ -6696,6 +6917,8 @@ def stream_with_fallback(system_msg: str, user_msg: str, skip_nokey_models=None,
         google_auto_models = _google_candidates()
         for key_idx, c in enumerate(active_genai_clients):
             for model_name in google_auto_models:
+                if _is_skipped(model_name, f"GenAI/{model_name}"):
+                    continue
                 try:
                     _thinks = is_thinking_model(model_name)
                     print(f"=== Streaming with GenAI key {key_idx + 1} / {model_name} (thinking={'HIGH' if _thinks else 'OFF'}) ===", flush=True)
@@ -6715,6 +6938,7 @@ def stream_with_fallback(system_msg: str, user_msg: str, skip_nokey_models=None,
                     return _finalize_genai_stream(stream, f"GenAI/{model_name}", thinks=_thinks)
                 except Exception as e:
                     err_str = str(e)
+                    errors.append(f"GenAI/key{key_idx + 1}/{model_name}: {err_str}")
                     print(f"  GenAI key {key_idx + 1} / {model_name} failed: {err_str}", flush=True)
                     is_fatal = any(x in err_str.lower() for x in [
                         '403', '400', 'invalid api key', 'permission denied',
@@ -6731,6 +6955,8 @@ def stream_with_fallback(system_msg: str, user_msg: str, skip_nokey_models=None,
     # 2b. Fallback to user's OpenAI / Anthropic / OpenAI-compatible client (e.g., auto /generate-audio)
     if active_openai_client:
         for m_name in _openai_candidates():
+            if _is_skipped(m_name, f"OpenAI/{m_name}"):
+                continue
             try:
                 print(f"=== Streaming fallback with OpenAI ({m_name}) ===")
                 stream = _chat_completions_with_temp_fallback(
@@ -6739,11 +6965,14 @@ def stream_with_fallback(system_msg: str, user_msg: str, skip_nokey_models=None,
                 )
                 return _finalize_compat_stream(stream, f"OpenAI/{m_name}", reasoning_tags=True)
             except Exception as e:
+                errors.append(f"OpenAI/{m_name}: {e}")
                 print(f"  OpenAI {m_name} streaming failed: {e}")
 
     # 2c. Fallback to user's separate Mercury keyless OpenAI-compatible client when configured
     if active_keyless_openai_client:
         for m_name in _user_openai_models_for_keyless(user_keys):
+            if _is_skipped(m_name, f"Mercury (Keyless API)/{m_name}"):
+                continue
             try:
                 print(f"=== Streaming fallback with Mercury (Keyless API) ({m_name}) ===")
                 stream = _chat_completions_with_temp_fallback(
@@ -6752,6 +6981,7 @@ def stream_with_fallback(system_msg: str, user_msg: str, skip_nokey_models=None,
                 )
                 return _finalize_compat_stream(stream, f"Mercury (Keyless API)/{m_name}", reasoning_tags=True)
             except Exception as e:
+                errors.append(f"Mercury/{m_name}: {e}")
                 print(f"  Mercury keyless model {m_name} streaming failed: {e}")
 
     # 3. Try remaining Nokey models (non-story specific)
@@ -6801,6 +7031,8 @@ def stream_with_fallback(system_msg: str, user_msg: str, skip_nokey_models=None,
     if active_groq_client:
         if approx_tokens < 6000:
             for model in _groq_candidates():
+                if _is_skipped(model, f"Groq/{model}"):
+                    continue
                 try:
                     print(f"=== Streaming with Groq ({model}) ===")
                     stream = _chat_completions_with_temp_fallback(
@@ -6813,6 +7045,7 @@ def stream_with_fallback(system_msg: str, user_msg: str, skip_nokey_models=None,
                     return _finalize_compat_stream(stream, f"Groq/{model}")
                 except Exception as e:
                     err_str = str(e)
+                    errors.append(f"Groq/{model}: {err_str}")
                     print(f"  Groq {model} streaming failed: {err_str}")
                     if "413" in err_str: # Context limit exceeded
                         print("  -> Context too large for Groq. Skipping rest of Groq models.")
@@ -6823,6 +7056,8 @@ def stream_with_fallback(system_msg: str, user_msg: str, skip_nokey_models=None,
     # 5. Try Mistral (Stream) - Reliable Fallback
     if active_mistral_client:
         for model in MISTRAL_MODELS:
+            if _is_skipped(model, f"Mistral/{model}"):
+                continue
             try:
                 print(f"=== Streaming with Mistral ({model}) ===")
                 stream = _chat_completions_with_temp_fallback(
@@ -6854,11 +7089,14 @@ def stream_with_fallback(system_msg: str, user_msg: str, skip_nokey_models=None,
 
                 return _finalize_compat_stream(stream, f"Mistral/{model}", custom_gen=mistral_adapter())
             except Exception as e:
+                errors.append(f"Mistral/{model}: {e}")
                 print(f"  Mistral {model} streaming failed: {e}")
 
     # 6. Try OpenRouter (Rotate)
     if active_openrouter_client:
         for model in _openrouter_candidates():
+            if _is_skipped(model, f"OpenRouter/{model}"):
+                continue
             try:
                 print(f"=== Streaming with OpenRouter ({model}) ===")
                 stream = _chat_completions_with_temp_fallback(
@@ -6874,11 +7112,14 @@ def stream_with_fallback(system_msg: str, user_msg: str, skip_nokey_models=None,
                 )
                 return _finalize_compat_stream(stream, f"OpenRouter/{model}")
             except Exception as e:
+                errors.append(f"OpenRouter/{model}: {e}")
                 print(f"  OpenRouter {model} streaming failed: {e}")
 
     # 7. Try Hugging Face (Stream)
     if active_hf_client:
         for model in HF_MODELS:
+            if _is_skipped(model, f"HuggingFace/{model}"):
+                continue
             try:
                 print(f"=== Streaming with Hugging Face ({model}) ===")
                 stream = _chat_completions_with_temp_fallback(
@@ -6890,12 +7131,15 @@ def stream_with_fallback(system_msg: str, user_msg: str, skip_nokey_models=None,
                 )
                 return _finalize_compat_stream(stream, f"HuggingFace/{model}")
             except Exception as e:
+                errors.append(f"HuggingFace/{model}: {e}")
                 print(f"  Hugging Face {model} streaming failed: {e}")
 
     # 8. Try Cerebras (Stream - Layer 5)
     if active_cerebras_client:
         if approx_tokens < 8000: # Cerebras limit ~8k
             for model in CEREBRAS_MODELS:
+                if _is_skipped(model, f"Cerebras/{model}"):
+                    continue
                 try:
                     print(f"=== Streaming with Cerebras ({model}) ===")
                     stream = _chat_completions_with_temp_fallback(
@@ -6907,17 +7151,19 @@ def stream_with_fallback(system_msg: str, user_msg: str, skip_nokey_models=None,
                     )
                     return _finalize_compat_stream(stream, f"Cerebras/{model}")
                 except Exception as e:
+                    errors.append(f"Cerebras/{model}: {e}")
                     print(f"  Cerebras {model} streaming failed: {e}")
         else:
             print(f"=== Skipping Cerebras (Context too large: ~{int(approx_tokens)} tokens > 8000 limit) ===")
 
     # 9. Fallback to Google GenAI
-    errors = []
     final_google_models = list(FALLBACK_MODELS) or _google_candidates()
     for key_idx, c in enumerate(active_genai_clients):
 
         print(f"=== Streaming with API key {key_idx + 1} ===", flush=True)
         for model_name in final_google_models:
+            if _is_skipped(model_name):
+                continue
             try:
                 print(f"  Streaming model: {model_name}", flush=True)
                 if is_thinking_model(model_name):
@@ -6957,7 +7203,9 @@ def stream_with_fallback(system_msg: str, user_msg: str, skip_nokey_models=None,
                     continue
         print(f"=== All models failed/skipped on key {key_idx + 1}, switching key ===", flush=True)
     error_summary = "\n".join(errors)
-    raise Exception(f"All models failed across {len(active_genai_clients)} key(s).\n{error_summary}")
+    if active_genai_clients:
+        raise Exception(f"All models failed across {len(active_genai_clients)} key(s).\n{error_summary}")
+    raise Exception(f"All configured providers failed.\n{error_summary}")
 
 def retry_empty_stream_with_fallback(system_msg: str, user_msg: str, failed_model_name: str, is_thinking: bool, nvidia_models: list = None, user_info: dict = None):
     """Retry once when a Nokey stream ends without any visible text."""
@@ -7883,16 +8131,22 @@ def background_analysis(story_id: str, full_story: str, new_text: str, user_id: 
         # server-side model calls and are non-critical.)
         if local_output is None:
             try:
-                update_inventory(story_id, new_text, user_id=user_id, user_info=user_info)
-                _analysis_note(story_id, user_id, "ok", "Inventory pass complete")
+                inv_ok = update_inventory(story_id, new_text, user_id=user_id, user_info=user_info)
+                if inv_ok is False:
+                    _analysis_note(story_id, user_id, "error", "Inventory pass failed")
+                else:
+                    _analysis_note(story_id, user_id, "ok", "Inventory pass complete")
             except Exception as inv_err:
                 print(f"  [INVENTORY] Error (non-critical): {inv_err}")
                 _analysis_note(story_id, user_id, "error", f"Inventory pass failed: {inv_err}")
 
             # === Phase 2: Verification Layer — cross-check all reference files ===
             try:
-                verify_reference_files(story_id, user_id=user_id, user_info=user_info)
-                _analysis_note(story_id, user_id, "ok", "Verification pass complete")
+                ver_ok = verify_reference_files(story_id, user_id=user_id, user_info=user_info)
+                if ver_ok is False:
+                    _analysis_note(story_id, user_id, "error", "Verification pass failed for one or more files")
+                else:
+                    _analysis_note(story_id, user_id, "ok", "Verification pass complete")
             except Exception as verify_err:
                 print(f"  [VERIFY] Error (non-critical): {verify_err}")
                 _analysis_note(story_id, user_id, "error", f"Verification pass failed: {verify_err}")
@@ -8088,7 +8342,11 @@ async def delete_dangling_prompts(story_id: str, user_info: dict = Depends(requi
                 "_turn_undo_pending.json": None,
                 "pending_retry.json": None,
             })
-            sync_story_directory_to_firestore(user_id, story_id)
+            _sync_or_raise_503(
+                user_id,
+                story_id,
+                "Discarded locally, but cloud storage sync failed. Please try again so your cloud history updates.",
+            )
 
         return {"removed": removed}
 
@@ -8136,7 +8394,7 @@ async def delete_turn(story_id: str, body: dict, user_info: dict = Depends(requi
         detail = str(exc) if isinstance(exc, CheckpointError) else "The saved turn data is invalid. Nothing was deleted."
         raise HTTPException(status_code=409, detail=detail) from exc
     finally:
-        end_story_turn(story_id, user_id, token)
+        end_story_turn(story_id, user_id, token, outcome="idle")
 
 @app.post("/story/{story_id}/undo")
 async def undo_last(story_id: str, user_info: dict = Depends(require_authenticated_user), feedback_input: Optional[FeedbackUndoInput] = None):
@@ -8151,7 +8409,7 @@ async def undo_last(story_id: str, user_info: dict = Depends(require_authenticat
         detail = str(exc) if isinstance(exc, CheckpointError) else "The saved undo data is invalid. Nothing was changed."
         raise HTTPException(status_code=409, detail=detail) from exc
     finally:
-        end_story_turn(story_id, user_id, token)
+        end_story_turn(story_id, user_id, token, outcome="idle")
 
 
 def _undo_last_locked(story_id: str, user_info: dict, feedback_input: Optional[FeedbackUndoInput]):
@@ -8190,7 +8448,11 @@ def _undo_last_locked(story_id: str, user_info: dict, feedback_input: Optional[F
             "chat_log.json": json.dumps(entries, ensure_ascii=False),
             "_turn_undo_pending.json": None, "pending_retry.json": None,
         })
-        sync_story_directory_to_firestore(user_id, story_id)
+        _sync_or_raise_503(
+            user_id,
+            story_id,
+            "Undone locally, but cloud storage sync failed. Please try again so your cloud history updates.",
+        )
         return {"removed_text": "", "restored_prompt": dangling.get("text", "")}
 
     # Find the last AI entry
@@ -8238,7 +8500,11 @@ def _undo_last_locked(story_id: str, user_info: dict, feedback_input: Optional[F
                  "time": time.strftime("%H:%M"), "regeneration": regeneration.model_dump()}
     restored_files = TurnCheckpoints(get_story_dir(story_id, uid=user_id), _atomic_write_text).undo(
         story_content, entries, retry)
-    sync_story_directory_to_firestore(user_id, story_id)
+    _sync_or_raise_503(
+        user_id,
+        story_id,
+        "Undone locally, but cloud storage sync failed. Please try again so your cloud history updates.",
+    )
     print(f"Undo: restored {restored_files} reference files and the previous manuscript/transcript.")
 
     result = {"removed_text": ai_text_clean, "restored_prompt": restored_prompt, "model_thoughts": model_thoughts,
@@ -8377,57 +8643,7 @@ async def generate_with_audio(
         # Model 2 (Story Generator) gets ALL .md files for full context.
         # Model 3 (Rules Editor) gets only rules + style + generated text.
 
-        KNOWN_FILES = {
-            "characters.md": "CHARACTERS",
-            "positions.md": "CURRENT POSITIONS (where everyone is RIGHT NOW - trust this over older mentions in the story)",
-            "locations.md": "LOCATIONS",
-            "items.md": "ITEMS",
-            "villains.md": "VILLAINS",
-            "incidents.md": "KEY INCIDENTS",
-            "audio_log.md": "AUDIO LOG (songs/music the user has shared — remember these)",
-            "style.md": "STYLE GUIDE (follow these writing rules)",
-            "time.md": "STORY TIMELINE (day, time, and event order)",
-            "summary.md": "STORY SUMMARY SO FAR",
-        }
-        # Deliberate reading order: lore/reference material first, then style/timeline/summary,
-        # so the full story text (added last, below) sits closest to where generation begins -
-        # that's where a model's attention is strongest, and it's the actual continuation point.
-        CONTEXT_FILE_ORDER = ["characters.md", "positions.md", "locations.md", "items.md", "villains.md",
-                              "incidents.md", "audio_log.md", "style.md",
-                              "time.md", "summary.md"]
-        SKIP_FILES = {"rules.md", "context.md", "story.md", "consistency.md"}  # Diagnostics stay out of model context.
-
-        story_context_parts = []
-        rules_text = ""
-        all_md_files = {f for f in os.listdir(story_dir) if f.endswith(".md")}
-
-        # rules.md needs a read even though it's skipped from the general dump (used separately)
-        rules_path = os.path.join(story_dir, "rules.md")
-        if os.path.exists(rules_path):
-            try:
-                with open(rules_path, "r", encoding="utf-8") as f:
-                    rules_text = f.read().strip()
-            except Exception as e:
-                print(f"  Warning: Could not read rules.md: {e}")
-
-        ordered_files = CONTEXT_FILE_ORDER + sorted(all_md_files - set(CONTEXT_FILE_ORDER) - SKIP_FILES)
-        for md_file in ordered_files:
-            if md_file not in all_md_files or md_file.casefold() in SKIP_FILES:
-                continue
-            filepath = os.path.join(story_dir, md_file)
-            try:
-                with open(filepath, "r", encoding="utf-8") as f:
-                    content = f.read().strip()
-                if not content:
-                    continue
-                if md_file == "characters.md":
-                    content = compact_character_content(content)
-                    if not content:
-                        continue
-                header = KNOWN_FILES.get(md_file, f"ADDITIONAL CONTEXT — {md_file.replace('.md', '').upper()}")
-                story_context_parts.append(f"=== {header} ===\n{content}")
-            except Exception as e:
-                print(f"  Warning: Could not read {md_file}: {e}")
+        story_context_parts, rules_text, audio_style_text = _read_story_context_parts(story_dir, compact_characters=True)
 
         # FULL story text - the entire story.md, every turn. Placed last so it sits closest
         # to the generation point (strongest attention, and it's literally where the
@@ -8499,12 +8715,7 @@ IMPORTANT: Write your response as part of the ongoing story narrative, not as a 
             
             yield f"data: {json.dumps({'type': 'info', 'model': 'Listening to audio...'})}\n\n"
             
-            # Read style.md for rules editor (used later in post-processing)
-            style_text = ""
-            style_path = get_style_path(story_id, uid=user_id)
-            if os.path.exists(style_path):
-                with open(style_path, "r", encoding="utf-8") as f:
-                    style_text = f.read().strip()
+            style_text = audio_style_text
             
             if stop_requested(story_id, user_id, turn_token):
                 raise _StopRequested("Generation stopped before media analysis")
@@ -8553,21 +8764,65 @@ Use that analysis and the user's prompt to write the next part of the story. Do 
 
             print(f"[PIPELINE] Model 3: Starting story generation (system: {len(pipeline_system)} chars)")
             
-            # Stream Model 3 (Story Generator) — NO audio bytes, just text
+            # Stream Model 3 (Story Generator) with chunk-1 retry/fallback protection
             stream = None
+            stream_model_name = ""
+            stream_is_thinking = False
             try:
-                # Retry the SAME model on provider overload / rate limits.
                 _a_attempt = 0
+                skip_models = set()
+                saw_stream_chunk = False
+                chunk_normalizer = StreamChunkNormalizer(seed_text=story_seed_tail)
                 while True:
                     if stop_requested(story_id, user_id, turn_token):
                         raise _StopRequested("Generation stopped before provider connection")
+                    stream = None
+                    model_name = ""
+                    is_thinking = False
                     try:
-                        stream, model_name, is_thinking = stream_with_fallback(pipeline_system, pipeline_user, user_info=user_info)
+                        stream, model_name, is_thinking = stream_with_fallback(
+                            pipeline_system, pipeline_user, user_info=user_info, skip_models=skip_models
+                        )
+                        if stop_requested(story_id, user_id, turn_token):
+                            _close_stream(stream)
+                            raise _StopRequested("Generation stopped while opening provider stream")
+                        model_used_ref = model_name
+                        stream_model_name = model_name
+                        stream_is_thinking = is_thinking
+                        yield f"data: {json.dumps({'type': 'info', 'model': model_used_ref})}\n\n"
+                        if stream_is_thinking:
+                            yield f"data: {json.dumps({'type': 'thinking', 'message': model_used_ref + ' is thinking deeply... this may take a few minutes.'})}\n\n"
+                        stream = _heartbeat_stream(stream)
+                        for chunk in stream:
+                            if stop_requested(story_id, user_id, turn_token):
+                                raise _StopRequested("Generation stopped mid-stream")
+                            if chunk is _HEARTBEAT:
+                                yield f"data: {json.dumps({'type': 'heartbeat'})}\n\n"
+                                continue
+                            saw_stream_chunk = True
+                            text_content = _safe_chunk_text(chunk)
+                            if text_content:
+                                fresh_text = chunk_normalizer.take(text_content)
+                                if not fresh_text:
+                                    continue
+                                full_response += fresh_text
+                                yield f"data: {json.dumps({'type': 'chunk', 'text': fresh_text})}\n\n"
                         break
                     except _StopRequested:
+                        _close_stream(stream)
                         raise
                     except Exception as _a_err:
-                        if _a_attempt >= MAX_TRANSIENT_RETRIES or not is_transient_error(_a_err):
+                        _close_stream(stream)
+                        if saw_stream_chunk:
+                            raise
+                        if not is_transient_error(_a_err):
+                            if model_name and model_name not in skip_models and len(skip_models) < 12:
+                                print(f"[Fallback] Audio-pipeline model {model_name} failed before first chunk ({_a_err}); trying next candidate.", flush=True)
+                                skip_models.add(model_name)
+                                chunk_normalizer = StreamChunkNormalizer(seed_text=story_seed_tail)
+                                continue
+                            raise
+                        if _a_attempt >= MAX_TRANSIENT_RETRIES:
                             raise
                         _a_attempt += 1
                         _a_wait = _transient_delay(_a_attempt)
@@ -8582,12 +8837,7 @@ Use that analysis and the user's prompt to write the next part of the story. Do 
                             _waited += 0.5
                             if _waited % 10 < 0.5:
                                 yield f"data: {json.dumps({'type': 'heartbeat'})}\n\n"
-                if stop_requested(story_id, user_id, turn_token):
-                    _close_stream(stream)
-                    raise _StopRequested("Generation stopped while opening provider stream")
-                model_used_ref = model_name
-                stream_model_name = model_name
-                stream_is_thinking = is_thinking
+                        chunk_normalizer = StreamChunkNormalizer(seed_text=story_seed_tail)
             except _StopRequested:
                 _close_stream(stream)
                 raise
@@ -8597,32 +8847,6 @@ Use that analysis and the user's prompt to write the next part of the story. Do 
                 write_pending_retry(story_id, uid=user_id, prompt=user_input, error=f'Story generation failed: {_friendly_api_error(e)}')
                 yield f"data: {json.dumps({'type': 'error', 'message': f'Story generation failed: {_friendly_api_error(e)}'})}\n\n"
                 return
-
-            # Update model info
-            yield f"data: {json.dumps({'type': 'info', 'model': model_used_ref})}\n\n"
-            if stream_is_thinking:
-                yield f"data: {json.dumps({'type': 'thinking', 'message': model_used_ref + ' is thinking deeply... this may take a few minutes.'})}\n\n"
-
-            # Stream the response with heartbeats and deterministic stream closure.
-            chunk_normalizer = StreamChunkNormalizer(seed_text=story_seed_tail)
-            stream = _heartbeat_stream(stream)
-            try:
-                for chunk in stream:
-                    if stop_requested(story_id, user_id, turn_token):
-                        raise _StopRequested("Generation stopped mid-stream")
-                    if chunk is _HEARTBEAT:
-                        yield f"data: {json.dumps({'type': 'heartbeat'})}\n\n"
-                        continue
-                    text_content = _safe_chunk_text(chunk)
-
-                    if text_content:
-                        fresh_text = chunk_normalizer.take(text_content)
-                        if not fresh_text:
-                            continue
-                        full_response += fresh_text
-                        yield f"data: {json.dumps({'type': 'chunk', 'text': fresh_text})}\n\n"
-            finally:
-                _close_stream(stream)
 
             if not full_response:
                 retry_result = retry_empty_stream_with_fallback(
@@ -8734,7 +8958,7 @@ Use that analysis and the user's prompt to write the next part of the story. Do 
                     if stop_requested(story_id, user_id, turn_token):
                         raise _StopRequested("Generation stopped during rules editing")
                     refined_text += piece
-                    if last_display_chunk is not None and piece == last_display_chunk:
+                    if last_display_chunk is not None and piece == last_display_chunk and len(piece) >= 12:
                         continue
                     last_display_chunk = piece
                     yield f"data: {json.dumps({'type': 'chunk', 'text': piece})}\n\n"
@@ -8878,21 +9102,8 @@ Use that analysis and the user's prompt to write the next part of the story. Do 
 # ---------------------------------------------------------------------------
 
 
-def _build_generate_messages(story_id: str, uid: str, user_input: str) -> dict:
-    """Assemble the exact system + user messages used by /generate for a story
-    continuation turn, without calling any model. Returns dict with system_msg,
-    user_msg, rules_text, style_text, full_story_text, story_path, story_dir."""
-    story_path = get_story_path(story_id, uid=uid)
-    story_dir = get_story_dir(story_id, uid=uid)
-
-    full_story_text = ""
-    if os.path.exists(story_path):
-        with open(story_path, "r", encoding="utf-8") as f:
-            full_story_text = f.read()
-
-    # Auto-read ALL .md files from the story folder for system context
-    # Known files get labeled headers; unknown extras get auto-labeled
-    # NOTE: 'rules.md' is handled separately for priority.
+def _read_story_context_parts(story_dir: str, *, compact_characters: bool = False) -> tuple[list[str], str, str]:
+    """Read story context files in display order using case-insensitive filename matching."""
     KNOWN_FILES = {
         "characters.md": "CHARACTERS",
         "positions.md": "CURRENT POSITIONS (where everyone is RIGHT NOW - trust this over older mentions in the story)",
@@ -8905,42 +9116,63 @@ def _build_generate_messages(story_id: str, uid: str, user_input: str) -> dict:
         "time.md": "STORY TIMELINE (day, time, and event order)",
         "summary.md": "STORY SUMMARY SO FAR",
     }
-    # Deliberate reading order: lore/reference material first, then style/timeline/summary,
-    # so the full story text (added last, below) sits closest to where generation begins -
-    # that's where a model's attention is strongest, and it's the actual continuation point.
-    CONTEXT_FILE_ORDER = ["characters.md", "positions.md", "locations.md", "items.md", "villains.md",
-                          "incidents.md", "audio_log.md", "style.md",
-                          "time.md", "summary.md"]
-    SKIP_FILES = {"rules.md", "context.md", "story.md", "consistency.md"}  # Diagnostics stay out of model context.
+    CONTEXT_FILE_ORDER = [
+        "characters.md", "positions.md", "locations.md", "items.md", "villains.md",
+        "incidents.md", "audio_log.md", "style.md", "time.md", "summary.md",
+    ]
+    SKIP_FILES = {"rules.md", "context.md", "story.md", "consistency.md"}
 
     story_context_parts = []
     rules_text = ""
     style_text = ""
-    all_md_files = {f for f in os.listdir(story_dir) if f.endswith(".md")}
+    all_md_files = {f for f in os.listdir(story_dir) if f.lower().endswith(".md")}
+    files_by_cf = {f.casefold(): f for f in all_md_files}
 
-    rules_path = get_rules_path(story_id, uid=uid)
-    if os.path.exists(rules_path):
-        with open(rules_path, "r", encoding="utf-8") as f:
-            rules_text = f.read().strip()
+    rules_file = files_by_cf.get("rules.md")
+    if rules_file:
+        try:
+            with open(os.path.join(story_dir, rules_file), "r", encoding="utf-8") as f:
+                rules_text = f.read().strip()
+        except Exception as e:
+            print(f"  Warning: Could not read {rules_file}: {e}")
 
-    ordered_files = CONTEXT_FILE_ORDER + sorted(all_md_files - set(CONTEXT_FILE_ORDER) - SKIP_FILES)
-    for md_file in ordered_files:
-        if md_file not in all_md_files or md_file.casefold() in SKIP_FILES:
+    extra_keys = sorted(cf for cf in files_by_cf if cf not in set(CONTEXT_FILE_ORDER) and cf not in SKIP_FILES)
+    for cf_key in CONTEXT_FILE_ORDER + extra_keys:
+        actual_name = files_by_cf.get(cf_key)
+        if not actual_name or cf_key in SKIP_FILES:
             continue
-
-        filepath = os.path.join(story_dir, md_file)
+        filepath = os.path.join(story_dir, actual_name)
         try:
             with open(filepath, "r", encoding="utf-8") as f:
                 content = f.read().strip()
             if not content:
                 continue
-            if md_file == "style.md":
-                style_text = content  # Capture for Rules Editor post-processing
-
-            header = KNOWN_FILES.get(md_file, f"ADDITIONAL CONTEXT — {md_file.replace('.md', '').upper()}")
+            if cf_key == "characters.md" and compact_characters:
+                content = compact_character_content(content)
+                if not content:
+                    continue
+            if cf_key == "style.md":
+                style_text = content
+            header = KNOWN_FILES.get(cf_key, f"ADDITIONAL CONTEXT — {actual_name[:-3].upper()}")
             story_context_parts.append(f"=== {header} ===\n{content}")
         except Exception as e:
-            print(f"  Warning: Could not read {md_file}: {e}")
+            print(f"  Warning: Could not read {actual_name}: {e}")
+    return story_context_parts, rules_text, style_text
+
+
+def _build_generate_messages(story_id: str, uid: str, user_input: str) -> dict:
+    """Assemble the exact system + user messages used by /generate for a story
+    continuation turn, without calling any model. Returns dict with system_msg,
+    user_msg, rules_text, style_text, full_story_text, story_path, story_dir."""
+    story_path = get_story_path(story_id, uid=uid)
+    story_dir = get_story_dir(story_id, uid=uid)
+
+    full_story_text = ""
+    if os.path.exists(story_path):
+        with open(story_path, "r", encoding="utf-8") as f:
+            full_story_text = f.read()
+
+    story_context_parts, rules_text, style_text = _read_story_context_parts(story_dir)
 
     # FULL story text - the entire story.md, every turn. Placed last so it sits closest
     # to the generation point (strongest attention, and it's literally where the
@@ -9142,11 +9374,13 @@ async def local_finish(story_id: str, payload: LocalFinishPayload, user_info: di
         _active_story_turns[key] = (current[0], now)
         if stop_requested(story_id, user_id, payload.turn_token):
             stopping = True
-        elif should_finalize:
-            # Atomically move into 'finalizing' before releasing the guard so /stop cannot interleave.
+        else:
+            # Atomically move into 'finalizing' before releasing the guard for both commit
+            # and error cleanup so concurrent /stop cannot drop or race pending_retry.
             _turn_progress.update(key, payload.turn_token, state="finalizing")
 
     keep_turn_active = False
+    committed = False
     try:
         if stopping:
             with get_story_lock(story_id, user_id):
@@ -9174,6 +9408,7 @@ async def local_finish(story_id: str, payload: LocalFinishPayload, user_info: di
         with get_story_lock(story_id, user_id):
             commit_ai_turn(story_id, text, f"Local/{model_name}", uid=user_id,
                            model_thoughts=payload.model_thoughts or extract_model_thoughts(payload.text))
+            committed = True
 
             if payload.audio_name:
                 try:
@@ -9204,7 +9439,15 @@ async def local_finish(story_id: str, payload: LocalFinishPayload, user_info: di
         return {"ok": True, "saved": True, "truncated": was_truncated}
     except Exception as e:
         print(f"[LocalFinish] Error: {e}")
-        return {"ok": False, "saved": False, "error": _friendly_api_error(e)}
+        friendly = _friendly_api_error(e)
+        if not committed and not stopping:
+            try:
+                with get_story_lock(story_id, user_id):
+                    remove_last_user_entry(story_id, uid=user_id)
+                    write_pending_retry(story_id, uid=user_id, prompt=payload.user_input, error=friendly, regeneration=payload.regeneration)
+            except Exception:
+                pass
+        return {"ok": False, "saved": False, "error": friendly}
     finally:
         try:
             with get_story_lock(story_id, user_id):
@@ -9399,13 +9642,11 @@ async def stop_generation(story_id: str, request: Request,
 async def generate_story(input_data: StoryInput, background_tasks: BackgroundTasks, user_info: dict = Depends(require_authenticated_user)):
     print(f"DEBUG: Received generation request for {input_data.story_id}", flush=True)
     user_id = user_info["uid"]
-    # Reject duplicate submissions BEFORE restoring files. Restoring while a
-    # worker is writing could replace its local story with an older cloud copy.
+    # Reject duplicate/conflicting requests before auth/provider checks or file restores.
     if story_turn_is_active(input_data.story_id, user_id):
         raise HTTPException(status_code=409, detail="Another generation is already running for this story")
     if get_analysis_status(input_data.story_id, user_id).get("state") == "running":
         raise HTTPException(status_code=409, detail="Wait for story analysis to finish before generating")
-    restore_story_directory_from_firestore(user_id, input_data.story_id)
     if not user_info["is_super_admin"]:
         user_keys = load_user_keys(user_id)
         api_keys = ["gemini_api_key", "openai_api_key", "openrouter_api_key", "groq_api_key", "nvidia_api_key"]
@@ -9415,82 +9656,42 @@ async def generate_story(input_data: StoryInput, background_tasks: BackgroundTas
     if not has_any_generation_provider(user_info):
         raise HTTPException(status_code=500, detail="No AI providers are configured or reachable.")
 
-    story_path = get_story_path(input_data.story_id, uid=user_id)
-    story_dir = get_story_dir(input_data.story_id, uid=user_id)
+    # Reserve the story turn BEFORE restoring or reading files so concurrent /delete,
+    # /undo, /analyze, or file edits cannot race against system prompt assembly.
+    turn_token = begin_story_turn(input_data.story_id, user_id)
+    try:
+        restore_story_directory_from_firestore(user_id, input_data.story_id)
+        with get_story_lock(input_data.story_id, user_id):
+            if get_analysis_status(input_data.story_id, user_id).get("state") == "running":
+                raise HTTPException(status_code=409, detail="Wait for story analysis to finish before generating")
+            story_path = get_story_path(input_data.story_id, uid=user_id)
+            story_dir = get_story_dir(input_data.story_id, uid=user_id)
 
-    # Read the full story text (needed later for appending)
-    full_story_text = ""
-    if os.path.exists(story_path):
-        with open(story_path, "r", encoding="utf-8") as f:
-            full_story_text = f.read()
+            full_story_text = ""
+            if os.path.exists(story_path):
+                with open(story_path, "r", encoding="utf-8") as f:
+                    full_story_text = f.read()
 
-    # Auto-read ALL .md files from the story folder for system context
-    # Known files get labeled headers; unknown extras get auto-labeled
-    # NOTE: 'rules.md' is handled separately for priority.
-    KNOWN_FILES = {
-        "characters.md": "CHARACTERS",
-        "positions.md": "CURRENT POSITIONS (where everyone is RIGHT NOW - trust this over older mentions in the story)",
-        "locations.md": "LOCATIONS",
-        "items.md": "ITEMS",
-        "villains.md": "VILLAINS",
-        "incidents.md": "KEY INCIDENTS",
-        "audio_log.md": "AUDIO LOG (songs/music the user has shared — remember these)",
-        "style.md": "STYLE GUIDE (follow these writing rules)",
-        "time.md": "STORY TIMELINE (day, time, and event order)",
-        "summary.md": "STORY SUMMARY SO FAR",
-    }
-    # Deliberate reading order: lore/reference material first, then style/timeline/summary,
-    # so the full story text (added last, below) sits closest to where generation begins -
-    # that's where a model's attention is strongest, and it's the actual continuation point.
-    CONTEXT_FILE_ORDER = ["characters.md", "positions.md", "locations.md", "items.md", "villains.md",
-                          "incidents.md", "audio_log.md", "style.md",
-                          "time.md", "summary.md"]
-    SKIP_FILES = {"rules.md", "context.md", "story.md", "consistency.md"}  # Diagnostics stay out of model context.
+            story_context_parts, rules_text, style_text = _read_story_context_parts(story_dir)
 
-    story_context_parts = []
-    rules_text = ""
-    style_text = ""
-    all_md_files = {f for f in os.listdir(story_dir) if f.endswith(".md")}
+            # FULL story text - the entire story.md, every turn. Placed last so it sits closest
+            # to the generation point (strongest attention, and it's literally where the
+            # continuation has to happen).
+            if full_story_text.strip():
+                story_context_parts.append(
+                    f"=== FULL STORY SO FAR (continue seamlessly from its final sentence) ===\n{full_story_text.strip()}"
+                )
 
-    rules_path = get_rules_path(input_data.story_id, uid=user_id)
-    if os.path.exists(rules_path):
-        with open(rules_path, "r", encoding="utf-8") as f:
-            rules_text = f.read().strip()
+            story_context = "\n\n".join(story_context_parts)
+            time_state = parse_current_time_state(input_data.story_id, uid=user_id)
+            if time_state:
+                story_context += f"\n\n\u23f0 {time_state}"
 
-    ordered_files = CONTEXT_FILE_ORDER + sorted(all_md_files - set(CONTEXT_FILE_ORDER) - SKIP_FILES)
-    for md_file in ordered_files:
-        if md_file not in all_md_files or md_file.casefold() in SKIP_FILES:
-            continue
-
-        filepath = os.path.join(story_dir, md_file)
-        try:
-            with open(filepath, "r", encoding="utf-8") as f:
-                content = f.read().strip()
-            if not content:
-                continue
-            if md_file == "style.md":
-                style_text = content  # Capture for Rules Editor post-processing
-
-            header = KNOWN_FILES.get(md_file, f"ADDITIONAL CONTEXT — {md_file.replace('.md', '').upper()}")
-            story_context_parts.append(f"=== {header} ===\n{content}")
-        except Exception as e:
-            print(f"  Warning: Could not read {md_file}: {e}")
-
-    # FULL story text - the entire story.md, every turn. Placed last so it sits closest
-    # to the generation point (strongest attention, and it's literally where the
-    # continuation has to happen).
-    if full_story_text.strip():
-        story_context_parts.append(
-            f"=== FULL STORY SO FAR (continue seamlessly from its final sentence) ===\n{full_story_text.strip()}"
-        )
-
-    # Build context without chat log first
-    story_context = "\n\n".join(story_context_parts)
-
-    # Inject current time state so the story generator knows what day/time it is
-    time_state = parse_current_time_state(input_data.story_id, uid=user_id)
-    if time_state:
-        story_context += f"\n\n\u23f0 {time_state}"
+            save_snapshot(input_data.story_id, uid=user_id)
+            append_chat_entry(input_data.story_id, "user", input_data.user_input, uid=user_id)
+    except Exception:
+        end_story_turn(input_data.story_id, user_id, turn_token, outcome="idle")
+        raise
 
     system_instruction = """Master System Instructions: Expert Fiction Co-Writer & Editor
 
@@ -9573,16 +9774,6 @@ You are an elite, professional creative writing partner and ghostwriter. Your pr
     story_seed_tail = full_story_text[-8000:]
     full_story_text = None
 
-    turn_token = begin_story_turn(input_data.story_id, user_id)
-    try:
-        # Save snapshot of .md files before generation (for undo)
-        save_snapshot(input_data.story_id, uid=user_id)
-        # Log the user's input to chat log
-        append_chat_entry(input_data.story_id, "user", input_data.user_input, uid=user_id)
-    except Exception:
-        end_story_turn(input_data.story_id, user_id, turn_token)
-        raise
-
     def _generate_worker():
         nonlocal system_msg, user_msg
         run_id = _run_id_for_token(turn_token)
@@ -9599,24 +9790,73 @@ You are an elite, professional creative writing partner and ghostwriter. Your pr
             # this model deliberately. Heartbeats keep the SSE connection alive during
             # the waits, and Stop stays responsive because we sleep in short slices.
             _open_attempt = 0
+            skip_models = set()
+            saw_stream_chunk = False
             while True:
+                if stop_requested(input_data.story_id, user_id, turn_token):
+                    raise _StopRequested("Generation stopped before provider connection")
+                stream = None
+                model_used = ""
+                is_thinking = False
                 try:
-                    if stop_requested(input_data.story_id, user_id, turn_token):
-                        raise _StopRequested("Generation stopped before provider connection")
                     stream, model_used, is_thinking = stream_with_fallback(
                         system_msg,
                         user_msg,
                         nvidia_models=NVIDIA_STORY_STREAM_MODELS,
                         selected_provider=input_data.provider,
                         selected_model=input_data.model,
-                        user_info=user_info
+                        user_info=user_info,
+                        skip_models=skip_models,
                     )
+                    if stop_requested(input_data.story_id, user_id, turn_token):
+                        _close_stream(stream)
+                        raise _StopRequested("Generation stopped while opening provider stream")
+                    print(f"DEBUG: Stream started, run={run_id}, model: {model_used}, thinking: {is_thinking}")
+                    model_used_ref = model_used
+                    yield f"data: {json.dumps({'type': 'info', 'model': model_used})}\n\n"
+                    if is_thinking:
+                        yield f"data: {json.dumps({'type': 'thinking', 'message': model_used + ' is thinking deeply... this may take a few minutes.'})}\n\n"
+                    stream = _heartbeat_stream(stream)
+                    for chunk in stream:
+                        if stop_requested(input_data.story_id, user_id, turn_token):
+                            print(f"[Stop] Stop requested mid-stream for {input_data.story_id}, run={run_id}; aborting turn.")
+                            raise _StopRequested("Generation stopped by user")
+                        if chunk is _HEARTBEAT:
+                            yield f"data: {json.dumps({'type': 'heartbeat'})}\n\n"
+                            continue
+                        saw_stream_chunk = True
+                        text_content = _safe_chunk_text(chunk)
+
+                        if text_content:
+                            fresh_text = chunk_normalizer.take(text_content)
+                            if not fresh_text:
+                                continue
+                            full_response += fresh_text
+                            yield f"data: {json.dumps({'type': 'chunk', 'text': fresh_text})}\n\n"
+                        else:
+                            finish_reason = "Unknown"
+                            candidates = getattr(chunk, 'candidates', None)
+                            if candidates:
+                                finish_reason = str(candidates[0].finish_reason)
+                            last_finish_reason = finish_reason
+                            print(f"DEBUG: Empty chunk. Reason: {finish_reason}")
                     break
                 except _StopRequested:
+                    _close_stream(stream)
                     raise
                 except Exception as _open_err:
-                    if (_open_attempt >= MAX_TRANSIENT_RETRIES
-                            or not is_transient_error(_open_err)):
+                    _close_stream(stream)
+                    if saw_stream_chunk:
+                        raise
+                    is_auto = not input_data.provider or input_data.provider == "auto"
+                    if not is_transient_error(_open_err):
+                        if (is_auto or input_data.provider == "google") and model_used and model_used not in skip_models and len(skip_models) < 12:
+                            print(f"[Fallback] Model {model_used} failed before first chunk ({_open_err}); skipping to next candidate.", flush=True)
+                            skip_models.add(model_used)
+                            chunk_normalizer = StreamChunkNormalizer(seed_text=story_seed_tail)
+                            continue
+                        raise
+                    if _open_attempt >= MAX_TRANSIENT_RETRIES:
                         raise
                     _open_attempt += 1
                     _wait = _transient_delay(_open_attempt)
@@ -9633,49 +9873,7 @@ You are an elite, professional creative writing partner and ghostwriter. Your pr
                         _waited += 0.5
                         if _waited % 10 < 0.5:
                             yield f"data: {json.dumps({'type': 'heartbeat'})}\n\n"
-            if stop_requested(input_data.story_id, user_id, turn_token):
-                _close_stream(stream)
-                raise _StopRequested("Generation stopped while opening provider stream")
-            print(f"DEBUG: Stream started, run={run_id}, model: {model_used}, thinking: {is_thinking}")
-            model_used_ref = model_used
-            
-            # Send model info
-            yield f"data: {json.dumps({'type': 'info', 'model': model_used})}\n\n"
-            
-            # Tell the UI the model is thinking (so it can show a spinner)
-            if is_thinking:
-                yield f"data: {json.dumps({'type': 'thinking', 'message': model_used + ' is thinking deeply... this may take a few minutes.'})}\n\n"
-
-            # Keep the SSE connection alive during long thinking phases - proxies
-            # and browsers kill idle connections (Windows: [Errno 9] Bad file
-            # descriptor), which used to abort the whole generation.
-            stream = _heartbeat_stream(stream)
-
-            try:
-                for chunk in stream:
-                    if stop_requested(input_data.story_id, user_id, turn_token):
-                        print(f"[Stop] Stop requested mid-stream for {input_data.story_id}, run={run_id}; aborting turn.")
-                        raise _StopRequested("Generation stopped by user")
-                    if chunk is _HEARTBEAT:
-                        yield f"data: {json.dumps({'type': 'heartbeat'})}\n\n"
-                        continue
-                    text_content = _safe_chunk_text(chunk)
-
-                    if text_content:
-                        fresh_text = chunk_normalizer.take(text_content)
-                        if not fresh_text:
-                            continue
-                        full_response += fresh_text
-                        yield f"data: {json.dumps({'type': 'chunk', 'text': fresh_text})}\n\n"
-                    else:
-                        finish_reason = "Unknown"
-                        candidates = getattr(chunk, 'candidates', None)
-                        if candidates:
-                            finish_reason = str(candidates[0].finish_reason)
-                        last_finish_reason = finish_reason
-                        print(f"DEBUG: Empty chunk. Reason: {finish_reason}")
-            finally:
-                _close_stream(stream)
+                    chunk_normalizer = StreamChunkNormalizer(seed_text=story_seed_tail)
             
             print(f"DEBUG: Stream finished. Full len: {len(full_response)}, finish_reason: {last_finish_reason}")
 
@@ -9801,12 +9999,12 @@ You are an elite, professional creative writing partner and ghostwriter. Your pr
             # Detect and fix truncation: trim to last complete sentence
             was_truncated = False
             stripped = full_response.rstrip()
-            if stripped and stripped[-1] not in '.!?""\u2019\u201d':
+            if stripped and stripped[-1] not in '.!?"\'\u2019\u201d':
                 # Response likely got cut off mid-sentence
                 # Find the last sentence-ending punctuation
-                last_period = max(stripped.rfind('. '), stripped.rfind('.\n'), stripped.rfind('."'), stripped.rfind('."'))
-                last_excl = max(stripped.rfind('! '), stripped.rfind('!\n'), stripped.rfind('!"'), stripped.rfind('!"'))
-                last_quest = max(stripped.rfind('? '), stripped.rfind('?\n'), stripped.rfind('?"'), stripped.rfind('?"'))
+                last_period = max(stripped.rfind('. '), stripped.rfind('.\n'), stripped.rfind('."'), stripped.rfind('.\u201d'))
+                last_excl = max(stripped.rfind('! '), stripped.rfind('!\n'), stripped.rfind('!"'), stripped.rfind('!\u201d'))
+                last_quest = max(stripped.rfind('? '), stripped.rfind('?\n'), stripped.rfind('?"'), stripped.rfind('?\u201d'))
                 # Also check if it ends with sentence-ending punct (not followed by space)
                 for end_char_pos in range(len(stripped) - 1, max(0, len(stripped) - 4), -1):
                     if stripped[end_char_pos] in '.!?':
@@ -9832,7 +10030,7 @@ You are an elite, professional creative writing partner and ghostwriter. Your pr
                     if stop_requested(input_data.story_id, user_id, turn_token):
                         raise _StopRequested("Generation stopped during rules editing")
                     refined_text += piece
-                    if last_display_chunk is not None and piece == last_display_chunk:
+                    if last_display_chunk is not None and piece == last_display_chunk and len(piece) >= 12:
                         continue
                     last_display_chunk = piece
                     yield f"data: {json.dumps({'type': 'chunk', 'text': piece})}\n\n"
@@ -10009,7 +10207,6 @@ async def favicon():
 import urllib.request
 import urllib.parse
 import datetime
-from concurrent.futures import ThreadPoolExecutor
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -10470,7 +10667,7 @@ def fetch_google_live_models(api_key: str = None):
             continue  # expired, invalid, restricted, or rate-limited key: try next
         except Exception as e:
             print(f"[Live Fetch Note] Google models fetch (key ...{key[-4:]}): {e}")
-            break
+            continue
     return None
 
 
@@ -10574,7 +10771,7 @@ def get_providers_and_models(user_info: dict = Depends(get_current_user_info)):
                 if protocol == "messages" and not is_opencode_zen(resolved_url):
                     display = "Anthropic Messages (Custom API)"
                 live = fetcher(
-                    user_keys[keyname],
+                    user_keys.get(keyname, ""),
                     base_url,
                     strict=True,
                     api_format=user_keys.get("openai_api_format", "auto"),
@@ -10592,8 +10789,8 @@ def get_providers_and_models(user_info: dict = Depends(get_current_user_info)):
                     provider_key="keyless",
                 )
             else:
-                live = fetcher(user_keys[keyname])
-        except ModelDiscoveryError as exc:
+                live = fetcher(user_keys.get(keyname, ""))
+        except (ModelDiscoveryError, ValueError) as exc:
             live = None
             errors[pkey] = f"{display}: {exc}"
         models = _dropdown_models(pkey, live)

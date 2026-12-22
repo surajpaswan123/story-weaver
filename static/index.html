@@ -598,7 +598,9 @@ document.addEventListener('keydown', (e) => {
         }
     }
     if (e.key === 'Tab') {
-        const activeModal = (overrideModal && !overrideModal.classList.contains('hidden') && overrideModal) ||
+        const loginScreen = document.getElementById('login-screen');
+        const activeModal = (loginScreen && !loginScreen.classList.contains('hidden') && loginScreen) ||
+            (overrideModal && !overrideModal.classList.contains('hidden') && overrideModal) ||
             guestNag ||
             (settingsModal && !settingsModal.classList.contains('hidden') && settingsModal);
         if (activeModal) _trapModalTab(activeModal, e);
@@ -1661,9 +1663,10 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
             updateSendButtonState();
             const timeout = setTimeout(() => request.controller.abort(), 12000);
             let refresh = false;
+            let status = null;
             try {
                 const res = await authFetch(`/story/${encodeURIComponent(request.storyId)}/generation-status`, { signal: request.controller.signal, cache: 'no-store' });
-                const status = await requireJsonResponse(res, 'Could not check generation status');
+                status = await requireJsonResponse(res, 'Could not check generation status');
                 if (!isCurrentStoryRead(request)) return;
                 refresh = reloadOnFinish && !status.active && Boolean(observedGeneration?.active || (status.run_id && status.run_id !== historyGenerationRunId));
                 generationStatusFailures = 0;
@@ -1671,12 +1674,19 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
             } catch (error) {
                 if (request.epoch !== storyViewEpoch || request.storyId !== currentStoryId || generationStatusRequest !== request) return;
                 generationStatusFailures++;
-                // A network error cannot prove that the server stopped working.
-                observedGeneration = { ...observedGeneration, active: true, state: 'unknown' };
-                input.disabled = true;
-                showGenerationRecovery('Could not reach the server to confirm this turn’s status. It may still be running. Retrying automatically; you can also check again.', true);
-                updateSendButtonState();
-                scheduleGenerationCheck();
+                if (observedGeneration?.active) {
+                    // A network error cannot prove that an active server turn stopped working.
+                    observedGeneration = { ...observedGeneration, active: true, state: 'unknown' };
+                    input.disabled = true;
+                    showGenerationRecovery('Could not reach the server to confirm this turn’s status. It may still be running. Retrying automatically; you can also check again.', true);
+                    updateSendButtonState();
+                    scheduleGenerationCheck();
+                } else {
+                    // Avoid locking an idle story into recovery mode on a transient focus/visibility error.
+                    showGenerationRecovery('Could not refresh generation status right now. Retrying automatically.', false);
+                    updateSendButtonState();
+                    scheduleGenerationCheck();
+                }
             } finally {
                 clearTimeout(timeout);
                 if (generationStatusRequest === request) {
@@ -1685,7 +1695,7 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
                 }
             }
             if (refresh && isCurrentStoryRead(request) && historyEnd >= historyTotal) await loadStory();
-            else if (refresh && isCurrentStoryRead(request)) historyGenerationRunId = status.run_id || '';
+            else if (refresh && isCurrentStoryRead(request)) historyGenerationRunId = status?.run_id || '';
             else if (isCurrentStoryRead(request) && observedGeneration?.active && observedGeneration.stream_available && historyEnd >= historyTotal) {
                 if (!liveGeneration) await loadStory();
                 else connectLiveGeneration(observedGeneration);
@@ -1887,10 +1897,17 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
 
 
         // ===== SCREEN READER HELPERS =====
+        let _srAnnounceTimer = null;
         function announceToScreenReader(text) {
-            // Clear then set to force re-announcement
+            if (!text) return;
+            if (_srAnnounceTimer) clearTimeout(_srAnnounceTimer);
+            const prev = srAnnouncer.textContent;
             srAnnouncer.textContent = '';
-            setTimeout(() => { srAnnouncer.textContent = text; }, 100);
+            // Ensure identical consecutive messages still re-announce without clobbering faster updates.
+            _srAnnounceTimer = setTimeout(() => {
+                _srAnnounceTimer = null;
+                srAnnouncer.textContent = text === prev ? text + '\u00A0' : text;
+            }, 60);
         }
 
         function announceStatus(text) {
@@ -1967,22 +1984,23 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
                 data.stories.forEach(story => {
                     const div = document.createElement('div');
                     div.dataset.id = story.id;
-                    div.className = `sidebar-item px-3 py-2.5 cursor-pointer flex items-center justify-between group ${story.id === currentStoryId ? 'active' : ''}`;
+                    const isSelected = story.id === currentStoryId;
+                    div.className = `sidebar-item px-3 py-2.5 flex items-center justify-between group ${isSelected ? 'active' : ''}`;
                     div.setAttribute('role', 'listitem');
-                    div.setAttribute('tabindex', '0');
                     // story.name can come from Firestore/Postgres titles (raw user/AI input) —
                     // escape it before it touches innerHTML or an attribute to prevent stored XSS.
                     const rawStoryName = String(story.name || story.id || 'Untitled');
                     const safeStoryName = escapeHtml(rawStoryName);
-                    div.setAttribute('aria-label', `${rawStoryName}, ${(story.size / 1024).toFixed(1)} kilobytes${story.id === currentStoryId ? ', currently selected' : ''}`);
-                    div.setAttribute('aria-current', story.id === currentStoryId ? 'true' : 'false');
-
                     const sizeKB = (story.size / 1024).toFixed(1);
+                    const baseLabel = `${rawStoryName}, ${sizeKB} kilobytes`;
+                    div.dataset.baseAriaLabel = baseLabel;
+                    div.setAttribute('aria-current', isSelected ? 'true' : 'false');
+
                     div.innerHTML = `
-                        <div class="min-w-0 flex-1">
+                        <button type="button" class="story-select-btn min-w-0 flex-1 text-left bg-transparent border-0 p-0 cursor-pointer" aria-label="${escapeHtml(baseLabel + (isSelected ? ', currently selected' : ''))}" aria-current="${isSelected ? 'true' : 'false'}">
                             <div class="text-sm truncate">${safeStoryName}</div>
                             <div class="text-xs text-stone-400">${sizeKB} KB</div>
-                        </div>
+                        </button>
                         <button type="button" class="delete-btn opacity-0 group-hover:opacity-100 focus:opacity-100 group-focus-within:opacity-100 text-stone-400 hover:text-red-500 p-1 transition-opacity" title="Delete" aria-label="Delete story ${safeStoryName}">
                             <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24" aria-hidden="true">
                                 <path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12"/>
@@ -1991,13 +2009,11 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
                     `;
 
                     const activateStory = () => switchStory(story.id, story.name);
+                    const selectBtn = div.querySelector('.story-select-btn');
+                    if (selectBtn) selectBtn.addEventListener('click', activateStory);
                     div.addEventListener('click', (e) => {
-                        if (e.target.closest('.delete-btn')) return;
+                        if (e.target.closest('.delete-btn') || e.target.closest('.story-select-btn')) return;
                         activateStory();
-                    });
-                    div.addEventListener('keydown', (e) => {
-                        if (e.target.closest('.delete-btn')) return;
-                        if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); activateStory(); }
                     });
 
                     div.querySelector('.delete-btn').addEventListener('click', (e) => {
@@ -2029,7 +2045,7 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
                     body: JSON.stringify({ name: name.trim() })
                 });
                 const data = await requireJsonResponse(res, 'Failed to create story');
-                switchStory(data.id, name.trim());
+                switchStory(data.id, data.name || name.trim());
                 loadStoryList();
             } catch (err) {
                 console.error('Failed to create story:', err);
@@ -2081,7 +2097,7 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
                 const newItems = [...storyList.querySelectorAll('.sidebar-item')];
                 if (newItems.length > 0) {
                     const targetIdx = deletedIdx >= 0 ? Math.min(deletedIdx, newItems.length - 1) : 0;
-                    newItems[targetIdx]?.focus();
+                    (newItems[targetIdx]?.querySelector('.story-select-btn') || newItems[targetIdx])?.focus();
                 } else {
                     document.getElementById('new-story-btn')?.focus();
                 }
@@ -2095,7 +2111,6 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
 
         async function triggerAnalysis() {
             if (!currentStoryId || currentStoryId === 'default') return;
-            const request = beginStoryRead('analysis');
             const btn = document.getElementById('analyze-btn');
             const originalHTML = btn.innerHTML;
             const originalLabel = btn.getAttribute('aria-label');
@@ -2108,6 +2123,8 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
                 announceStatus('Analysis cancelled.');
                 return;
             }
+
+            const request = beginStoryRead('analysis');
 
             if (_analysisPollTimer) { clearInterval(_analysisPollTimer); _analysisPollTimer = null; }
 
@@ -2192,6 +2209,12 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
                 const isActive = el.dataset.id === storyId;
                 el.classList.toggle('active', isActive);
                 el.setAttribute('aria-current', isActive ? 'true' : 'false');
+                const selectBtn = el.querySelector('.story-select-btn');
+                const baseLabel = el.dataset.baseAriaLabel;
+                if (selectBtn) {
+                    selectBtn.setAttribute('aria-current', isActive ? 'true' : 'false');
+                    if (baseLabel) selectBtn.setAttribute('aria-label', baseLabel + (isActive ? ', currently selected' : ''));
+                }
             });
             loadStory();
             refreshOpenPanels();
@@ -3152,7 +3175,7 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
                 generationStatusRequest = null;
                 updateSendButtonState();
             }
-            if (isGenerating || historyLoading || observedGeneration?.active || generationStatusRequest) {
+            if (isGenerating || historyLoading || observedGeneration?.active || generationStatusRequest || ((typeof turnActionBusy !== 'undefined' && turnActionBusy) && !preparedTurn)) {
                 if (preparedTurn) {
                     throw new Error('The replacement turn was prepared, but the page is still busy. Use Retry Failed Prompt; your feedback has been preserved.');
                 }
@@ -3243,6 +3266,7 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
 
             // Recheck after settings awaits before clearing input or starting generation.
             if (!generationIsCurrent() || isGenerating || observedGeneration?.active) return;
+            const previousLastUserPrompt = lastUserPrompt;
             lastUserPrompt = text;
             input.value = '';
             input.disabled = true;
@@ -3545,6 +3569,7 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
                     } else if (payload.type === 'stopped') {
                         stoppedTurn = true;
                         completed = true;
+                        lastUserPrompt = previousLastUserPrompt;
                         clearTimeout(paintTimer); paintTimer = null;
                         if (userBlock && userBlock.parentNode) userBlock.remove();
                         if (aiHeader && aiHeader.parentNode) aiHeader.remove();
@@ -3721,7 +3746,10 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
                 dismissBtn.type = 'button';
                 dismissBtn.className = 'px-3 py-1.5 bg-stone-200 hover:bg-stone-300 text-stone-700 rounded-lg text-xs font-semibold transition-colors';
                 dismissBtn.textContent = 'Dismiss';
-                dismissBtn.addEventListener('click', () => errorDiv.remove());
+                dismissBtn.addEventListener('click', () => {
+                    errorDiv.remove();
+                    if (!input.disabled) input.focus();
+                });
                 errorBtnWrap.appendChild(retryBtn);
                 errorBtnWrap.appendChild(dismissBtn);
 
@@ -3747,12 +3775,16 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
                 input.disabled = Boolean(isGuestMode || recoveryNeeded);
                 updateSendButtonState();
                 if (stoppedTurn) {
+                    lastUserPrompt = previousLastUserPrompt;
                     announceStatus('Ready');
+                    if (!input.disabled && (!document.activeElement || document.activeElement === document.body)) input.focus();
                 } else if (completed) {
                     announceStatus('Ready');
                     await loadStory();
+                    if (!input.disabled && (!document.activeElement || document.activeElement === document.body)) input.focus();
                 } else if (serverSettledError) {
                     announceStatus('Generation failed.');
+                    if (!input.disabled && (!document.activeElement || document.activeElement === document.body)) input.focus();
                 } else {
                     showGenerationRecovery('Checking whether generation continues on the server…', true);
                     announceStatus('Checking generation status…');
@@ -3784,7 +3816,10 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
             dismissBtn.type = 'button';
             dismissBtn.className = 'px-3 py-1.5 bg-stone-200 hover:bg-stone-300 text-stone-700 rounded-lg text-xs font-semibold transition-colors';
             dismissBtn.textContent = 'Dismiss';
-            dismissBtn.addEventListener('click', () => banner.remove());
+            dismissBtn.addEventListener('click', () => {
+                banner.remove();
+                if (!input.disabled) input.focus();
+            });
             btnWrap.appendChild(retryBtn);
             btnWrap.appendChild(dismissBtn);
             banner.appendChild(title);
@@ -3834,7 +3869,7 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
         let turnActionBusy = false;
 
         function showRegenerateFeedback(button) {
-            if (isGenerating || observedGeneration?.active || generationStatusRequest || feedbackRegenerationBusy) return;
+            if (isGenerating || (typeof historyLoading !== 'undefined' && historyLoading) || observedGeneration?.active || generationStatusRequest || feedbackRegenerationBusy || (typeof turnActionBusy !== 'undefined' && turnActionBusy)) return;
             if (isGuestMode) { showGuestNagDialog(); return; }
             const existing = document.getElementById('regeneration-feedback-input');
             if (existing) { existing.focus(); return; }
@@ -3863,7 +3898,7 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
 
         async function submitFeedbackRegeneration(event, form) {
             event.preventDefault();
-            if (isGenerating || observedGeneration?.active || generationStatusRequest || feedbackRegenerationBusy) return;
+            if (isGenerating || (typeof historyLoading !== 'undefined' && historyLoading) || observedGeneration?.active || generationStatusRequest || feedbackRegenerationBusy || (typeof turnActionBusy !== 'undefined' && turnActionBusy)) return;
             const request = beginStoryRead('feedback');
             const textarea = form.querySelector('textarea');
             const feedback = textarea.value;
@@ -3908,7 +3943,9 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
                 form.remove();
             } catch (error) {
                 if (!isCurrentStoryRead(request)) return;
-                status.textContent = error.message;
+                if (form.isConnected !== false) status.textContent = error.message;
+                else if (typeof showGenerationRecovery === 'function') showGenerationRecovery(error.message, false);
+                if (typeof announceStatus === 'function') announceStatus(error.message);
                 announceToScreenReader(error.message);
             } finally {
                 if (!isCurrentStoryRead(request)) return;
@@ -3921,7 +3958,7 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
         }
 
         async function regenerateStory() {
-            if (isGenerating || observedGeneration?.active || generationStatusRequest || feedbackRegenerationBusy || (typeof turnActionBusy !== 'undefined' && turnActionBusy)) return;
+            if (isGenerating || (typeof historyLoading !== 'undefined' && historyLoading) || observedGeneration?.active || generationStatusRequest || feedbackRegenerationBusy || (typeof turnActionBusy !== 'undefined' && turnActionBusy)) return;
             if (isGuestMode) {
                 showGuestNagDialog();
                 return;
@@ -3976,7 +4013,7 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
         }
 
         async function deleteDanglingPrompts() {
-            if (isGenerating || observedGeneration?.active || generationStatusRequest || feedbackRegenerationBusy || turnActionBusy) return;
+            if (isGenerating || (typeof historyLoading !== 'undefined' && historyLoading) || observedGeneration?.active || generationStatusRequest || feedbackRegenerationBusy || turnActionBusy) return;
             const ok = window.confirm(
                 'Discard this unanswered prompt? It never received an AI response (generation was interrupted), so no story text is lost.'
             );
@@ -4003,6 +4040,7 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
                         : 'Unanswered prompt discarded.'
                 );
                 announceStatus('Interrupted prompt discarded');
+                if (!input.disabled && (!document.activeElement || document.activeElement === document.body)) input.focus();
             } catch (err) {
                 if (!isCurrentStoryRead(request)) return;
                 console.error('Discard dangling failed:', err);
@@ -4014,7 +4052,7 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
         }
 
         async function deleteTurn(turnIndex) {
-            if (isGenerating || observedGeneration?.active || generationStatusRequest || feedbackRegenerationBusy || turnActionBusy) return;
+            if (isGenerating || (typeof historyLoading !== 'undefined' && historyLoading) || observedGeneration?.active || generationStatusRequest || feedbackRegenerationBusy || turnActionBusy) return;
             const humanTurn = turnIndex + 1;
             const ok = window.confirm(
                 `Delete turn ${humanTurn} and restore all story files to their saved state before it? This also removes reference notes added by that turn. Any later manual reference edits will be replaced.`
@@ -4044,6 +4082,7 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
                     `Turn ${humanTurn} deleted. The manuscript, chat history, and ${data.restored_files} reference files were restored. ${data.remaining_turns} turns remaining.`
                 );
                 announceStatus('Turn deleted and story files restored');
+                if (!input.disabled && (!document.activeElement || document.activeElement === document.body)) input.focus();
             } catch (err) {
                 if (!isCurrentStoryRead(request)) return;
                 console.error('Delete turn failed:', err);
@@ -4074,7 +4113,7 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
         }
 
         function editLastPrompt(btn) {
-            if (isGenerating || observedGeneration?.active || generationStatusRequest || feedbackRegenerationBusy || turnActionBusy) return;
+            if (isGenerating || (typeof historyLoading !== 'undefined' && historyLoading) || observedGeneration?.active || generationStatusRequest || feedbackRegenerationBusy || turnActionBusy) return;
             if (isGuestMode) {
                 showGuestNagDialog();
                 return;
@@ -4103,7 +4142,7 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
         }
 
         async function confirmEdit(btn) {
-            if (isGenerating || observedGeneration?.active || generationStatusRequest || feedbackRegenerationBusy || turnActionBusy) return;
+            if (isGenerating || (typeof historyLoading !== 'undefined' && historyLoading) || observedGeneration?.active || generationStatusRequest || feedbackRegenerationBusy || turnActionBusy) return;
             if (isGuestMode) {
                 showGuestNagDialog();
                 return;
@@ -4243,6 +4282,7 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
                         if (userProfile) userProfile.classList.remove('hidden');
                         if (userAvatar) userAvatar.src = user.photoURL || '';
                         if (userName) userName.textContent = user.displayName || user.email;
+                        if (input && !input.disabled && (!document.activeElement || document.activeElement === document.body)) input.focus();
                         console.log('[Auth] Signed in as:', user.email);
                         isGuestMode = false;
                         hideGuestBanner();
@@ -4297,12 +4337,16 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
             const appContainer = document.getElementById('app-container');
             const loginBtn = document.getElementById('login-btn');
             const userProfile = document.getElementById('user-profile');
+            const userAvatar = document.getElementById('user-avatar');
             const userName = document.getElementById('user-name');
             if (loginScreen) loginScreen.classList.add('hidden');
             if (appContainer) appContainer.classList.remove('hidden');
             if (loginBtn) loginBtn.classList.add('hidden');
             if (userProfile) userProfile.classList.remove('hidden');
+            if (userAvatar) { userAvatar.removeAttribute('src'); userAvatar.classList.add('hidden'); }
             if (userName) userName.textContent = 'Guest User';
+            const guestFocusTarget = document.getElementById('open-settings-btn') || document.querySelector('.tab-btn.active');
+            if (guestFocusTarget) guestFocusTarget.focus();
             currentUser = { email: 'guest@storyweaver.local', displayName: 'Guest User' };
             isGuestMode = true;
             showGuestBanner();
@@ -4322,7 +4366,8 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
             lastUserPrompt = '';
             isGuestMode = false;
             settingsRequestVersion++;
-            localModelRequestVersion++;
+            localDropdownRequestVersion++;
+            localPipelineRequestVersion++;
             for (const abortFn of activeLocalAborts.values()) {
                 try { abortFn(); } catch (_) {}
             }
@@ -4624,10 +4669,11 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
             }
         }
 
-        let localModelRequestVersion = 0;
+        let localDropdownRequestVersion = 0;
+        let localPipelineRequestVersion = 0;
 
         async function refreshLocalModelDropdown(modelSelect, preferredModel = '') {
-            const reqVersion = ++localModelRequestVersion;
+            const reqVersion = ++localDropdownRequestVersion;
             const cfg = getLocalServerConfig();
             if (!cfg.baseUrl) {
                 modelSelect.innerHTML = '<option value="" disabled selected>Local server not configured</option>';
@@ -4636,7 +4682,7 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
             modelSelect.innerHTML = '<option value="" disabled selected>Choose a model…</option>';
             try {
                 const models = await fetchLocalModels(cfg);
-                if (reqVersion !== localModelRequestVersion || document.getElementById('provider-select')?.value !== 'local') {
+                if (reqVersion !== localDropdownRequestVersion || document.getElementById('provider-select')?.value !== 'local') {
                     return;
                 }
                 for (const m of models) {
@@ -4654,7 +4700,7 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
                 }
                 fillLocalPipelineDropdowns(models);
             } catch (e) {
-                if (reqVersion !== localModelRequestVersion || document.getElementById('provider-select')?.value !== 'local') {
+                if (reqVersion !== localDropdownRequestVersion || document.getElementById('provider-select')?.value !== 'local') {
                     return;
                 }
                 if (modelSelect.options.length <= 1) {
@@ -4694,15 +4740,17 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
         }
 
         async function populateLocalPipelineModelDropdowns() {
-            const reqVersion = ++localModelRequestVersion;
+            const reqVersion = ++localPipelineRequestVersion;
             const cfg = getLocalServerConfig();
             if (!cfg.enabled || !cfg.baseUrl) return;
             try {
                 const models = await fetchLocalModels(cfg);
-                if (reqVersion !== localModelRequestVersion) return;
+                if (reqVersion !== localPipelineRequestVersion) return;
                 fillLocalPipelineDropdowns(models);
             } catch (e) {
-                if (reqVersion !== localModelRequestVersion) return;
+                if (reqVersion !== localPipelineRequestVersion) return;
+                // Drop stale options from prior open/cancelled edits while preserving dataset.val.
+                fillLocalPipelineDropdowns([]);
                 console.warn('Failed to populate local pipeline model dropdowns:', e);
             }
         }
@@ -4761,7 +4809,9 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
 
         async function runLocalGeneration(userText, modelVal, audioInfo, regeneration = null) {
             const turnStoryId = currentStoryId;
+            const startEpoch = typeof storyViewEpoch !== 'undefined' ? storyViewEpoch : 0;
             let turnToken = '';
+            const localViewChanged = () => currentStoryId !== turnStoryId || (typeof storyViewEpoch !== 'undefined' && storyViewEpoch !== startEpoch);
             const cfg = getLocalServerConfig();
             if (!cfg.baseUrl) throw new Error('Local server not configured. Add a base URL in Settings → Local OpenAI-Compatible Server.');
             const skipRulesCheck = !!document.getElementById('skip-rules-check')?.checked;
@@ -4818,6 +4868,7 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
 
             let savedAudioName, systemMsg, userMsg, storyModel, rulesModel, backgroundModel;
             try {
+                if (localViewChanged()) throw new Error('Story changed before local generation started.');
                 if (!turnToken) throw new Error('Server did not return a local generation turn token.');
                 savedAudioName = beginData.audio_name || ((audioInfo && audioInfo.name) || '');
                 systemMsg = beginData.system_msg || '';
@@ -4860,7 +4911,8 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
             // live and knows X-Story-Run-Id before generation finishes.
             let controller;
             const stream = new ReadableStream({
-                start(c) { controller = c; }
+                start(c) { controller = c; },
+                cancel() { abortLocalTurn(); }
             });
             const send = (obj) => {
                 try {
@@ -4884,9 +4936,26 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
 
                 let fullText = '';
                 let modelThoughts = '';
+                let reasoningTagOpen = false;
                 let sawChunk = false;
                 let rawBody = '';
                 let serverTurnEnded = false;
+
+                const closeReasoningTag = () => {
+                    if (reasoningTagOpen) {
+                        send({ type: 'chunk', text: '</thought>' });
+                        reasoningTagOpen = false;
+                    }
+                };
+                const localAudioFormat = (mime) => {
+                    const m = String(mime || 'audio/mpeg').toLowerCase().split(';')[0].trim();
+                    const map = {
+                        'audio/mpeg': 'mp3', 'audio/mp3': 'mp3', 'audio/wav': 'wav', 'audio/x-wav': 'wav',
+                        'audio/wave': 'wav', 'audio/mp4': 'm4a', 'audio/x-m4a': 'm4a', 'audio/m4a': 'm4a',
+                        'audio/ogg': 'ogg', 'audio/webm': 'webm', 'audio/flac': 'flac', 'audio/aac': 'aac'
+                    };
+                    return map[m] || (m.startsWith('audio/') ? m.slice(6) : 'mp3');
+                };
 
                 const processSseLine = (rawLine) => {
                     const line = rawLine.trim();
@@ -4899,13 +4968,17 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
                     const delta = choice.delta || {};
                     const reasoning = delta.reasoning_content || delta.reasoning;
                     if (reasoning) {
-                        modelThoughts += `<thought>${String(reasoning)}</thought>`;
-                        send({ type: 'chunk', text: '<thought>' });
-                        send({ type: 'chunk', text: String(reasoning) });
-                        send({ type: 'chunk', text: '</thought>' });
+                        const rStr = String(reasoning);
+                        modelThoughts += rStr;
+                        if (!reasoningTagOpen) {
+                            send({ type: 'chunk', text: '<thought>' });
+                            reasoningTagOpen = true;
+                        }
+                        send({ type: 'chunk', text: rStr });
                         sawChunk = true;
                     }
                     if (delta.content) {
+                        closeReasoningTag();
                         send({ type: 'chunk', text: delta.content });
                         fullText += delta.content;
                         sawChunk = true;
@@ -4928,7 +5001,7 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
                             { role: 'system', content: systemMsg },
                             { role: 'user', content: [
                                 { type: 'text', text: userMsg },
-                                { type: 'input_audio', input_audio: { data: base64, format: audioInfo.mime || 'audio/mpeg' } }
+                                { type: 'input_audio', input_audio: { data: base64, format: localAudioFormat(audioInfo.mime) } }
                             ] }
                         ];
                     } else {
@@ -4976,6 +5049,7 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
                     if (buffer.trim()) {
                         for (const rawLine of buffer.split('\n')) processSseLine(rawLine);
                     }
+                    closeReasoningTag();
                     // Fallback for servers that ignore stream:true and return one JSON body
                     if (!sawChunk && rawBody.trim()) {
                         try {
@@ -5064,6 +5138,18 @@ Pacing: Slow-burn with sudden action bursts" aria-label="Style guide text"></tex
                     }
                     // Background memory update on the local model too (every BATCH_SIZE-th turn).
                     await runLocalAnalysis(cfg, backgroundModel, baseUrl, headers, turnStoryId, turnToken, saveText, send, localAbort.signal);
+                    // Release the browser-direct turn BEFORE emitting 'done' so submitStory's
+                    // reload sees active=false instead of a false "browser turn still active" banner.
+                    if (turnToken && !serverTurnEnded) {
+                        try {
+                            await authFetch(`/story/${encodeURIComponent(turnStoryId)}/local-turn-end`, {
+                                method: 'POST',
+                                headers: { 'Content-Type': 'application/json' },
+                                body: JSON.stringify({ turn_token: turnToken })
+                            });
+                            turnToken = '';
+                        } catch (e) {}
+                    }
                     send({ type: 'done' });
                 } catch (err) {
                     if (stoppedByUser || (err && err.name === 'AbortError')) {

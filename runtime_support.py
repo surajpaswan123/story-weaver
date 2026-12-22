@@ -77,8 +77,8 @@ class TurnProgress:
             for event in source:
                 # Chunk payloads can be large. Their text never enters status storage.
                 if isinstance(event, str) and event.startswith('data: {"type": "chunk"'):
-                    # Rules-editor chunks belong to the editing stage.
-                    if self.status(key, token).get('state') != 'editing':
+                    # Preserve stopping, editing, and finalizing phases while draining chunks.
+                    if self.status(key, token).get('state') not in {'editing', 'stopping', 'finalizing'}:
                         self.update(key, token, state='generating')
                 elif isinstance(event, str) and event.startswith('data: '):
                     try:
